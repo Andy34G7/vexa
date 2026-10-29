@@ -71,6 +71,7 @@ void (async () => {
   const btn = (name: string, stuck = false) => ({ click: async () => (stuck ? Promise.reject(new Error('covered')) : void clicks.push(name)) });
   const tipsPage = {
     locator: () => ({ filter: () => ({ getByRole: () => ({ filter: () => ({ all: async () => [btn('stuck', true), btn('got it')] }) }) }) }),
+    evaluate: async () => { clicks.push('camera?'); return 'on'; },
   } as unknown as Page;
   const stop = dismissMeetPopups(tipsPage, 20);
   await new Promise((r) => setTimeout(r, 70));
@@ -79,6 +80,75 @@ void (async () => {
   await new Promise((r) => setTimeout(r, 60));
   check("tips: a stuck button doesn't block the next one", n >= 2 && clicks.every((c) => c === 'got it'), JSON.stringify(clicks));
   check('tips: no clicks after stop', clicks.length === n, `${n} -> ${clicks.length}`);
+  check('camera: not even read unless the logo is on', !clicks.includes('camera?'));
+
+  // the camera: a page whose button the test drives; evaluate(meetCamera, click) answers like the real one
+  // takes: a press turns it on; slow: it shows "on" only from the read after next (past the settle)
+  const cam = (start: string, takes = true, slow = false) => {
+    const st = { state: start, presses: 0, takes, pending: 0 };
+    const page = {
+      locator: () => ({ filter: () => ({ getByRole: () => ({ filter: () => ({ all: async () => [] }) }) }) }),
+      evaluate: async (_fn: unknown, click: boolean) => {
+        if (st.pending && --st.pending === 0) st.state = 'on';
+        if (click && st.state === 'off') { st.presses++; if (st.takes) slow ? (st.pending = 2) : (st.state = 'on'); }
+        return st.state;
+      },
+      waitForTimeout: async () => {},
+    } as unknown as Page;
+    return { st, page };
+  };
+  const run = async (c: ReturnType<typeof cam>, ms: number, during?: () => void, retryMs?: number) => {
+    const stopCam = dismissMeetPopups(c.page, 10, true, 0, retryMs);
+    await new Promise((r) => setTimeout(r, ms / 2)); during?.(); await new Promise((r) => setTimeout(r, ms / 2));
+    stopCam();
+  };
+  let c = cam('off');
+  await run(c, 80);
+  check('camera: found off, turned back on once', c.st.presses === 1 && c.st.state === 'on', JSON.stringify(c.st));
+  c = cam('locked');
+  await run(c, 80);
+  check('camera: blocked by the host, left alone', c.st.presses === 0, JSON.stringify(c.st));
+  c = cam('off', false);
+  await run(c, 150);
+  check("camera: a click that doesn't take is tried 3 times, then left", c.st.presses === 3, JSON.stringify(c.st));
+  c = cam('off');
+  const offAgain = setInterval(() => { c.st.state = 'off'; }, 15);
+  await run(c, 300);
+  clearInterval(offAgain);
+  check('camera: someone who keeps turning it off wins after 3', c.st.presses === 3, JSON.stringify(c.st));
+  c = cam('off', true, true);
+  await run(c, 120);
+  check('camera: a turn-on slower than the settle still counts, no extra presses', c.st.presses === 1 && c.st.state === 'on', JSON.stringify(c.st));
+  c = cam('off', false);
+  await run(c, 200, () => { c.st.state = 'locked'; setTimeout(() => { c.st.state = 'off'; c.st.takes = true; }, 30); });
+  check('camera: failures, then a host lock and unlock: turned on again', c.st.state === 'on', JSON.stringify(c.st));
+  c = cam('off', false);
+  await run(c, 240, () => { c.st.takes = true; }, 40);
+  // 3 quick presses, then one per 40 ms (every 10 ms would be ~12)
+  check('camera: after 3 failed presses it keeps trying, slowly', c.st.state === 'on' && c.st.presses >= 4 && c.st.presses <= 7, JSON.stringify(c.st));
+  c = cam('on');
+  await run(c, 40);
+  const before = c.st.presses;
+  c.st.state = 'off';
+  await new Promise((r) => setTimeout(r, 40));
+  check('camera: nothing pressed after stop', c.st.presses === before, JSON.stringify(c.st));
+
+  // closeTips off: the tip is logged once (its own words only), never clicked
+  const tipClicks: string[] = [];
+  const logged: string[] = [];
+  const origLog = console.log;
+  console.log = (m: string) => { logged.push(m); };
+  const quiet = {
+    locator: () => ({ filter: () => ({ allInnerTexts: async () => ['Ana joined. Camera might be blocked Check your privacy switch'],
+      getByRole: () => ({ filter: () => ({ all: async () => [{ click: async () => { tipClicks.push('x'); } }] }) }) }) }),
+  } as unknown as Page;
+  const stopQuiet = dismissMeetPopups(quiet, 10, false, 0, undefined, false);
+  await new Promise((r) => setTimeout(r, 50));
+  stopQuiet();
+  console.log = origLog;
+  const tipLines = logged.filter((m) => m.includes('camera tip'));
+  check('tips off: never clicked', tipClicks.length === 0);
+  check('tips off: logged once, only the tip words', tipLines.length === 1 && tipLines[0].endsWith('Camera might be blocked'), JSON.stringify(tipLines));
 
   if (failed) { console.error(`\n${failed} check(s) failed`); process.exit(1); }
   console.log('\nneu-consent: all checks passed');

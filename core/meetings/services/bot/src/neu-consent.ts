@@ -68,20 +68,85 @@ export async function postMeetChat(page: Page, text: string, tries = 3): Promise
   return posted;
 }
 
-/** Every 15 s for the whole call, closes the two Meet tips the camera brings up on the bot's screen, which is
+/** Runs in the Meet page: the bot's camera button, read (and with click, pressed) through the DOM. Meet hides
+ *  the toolbar while the pointer is idle, so it's never "visible" mid-call, and a DOM click moves no pointer
+ *  (no toolbar or tooltip on the recording). Locked: the host has blocked video. */
+export function meetCamera(click: boolean): 'on' | 'off' | 'locked' | 'none' {
+  // the bot package has no DOM lib: the page's document, typed as much as used here
+  type Button = { disabled?: boolean; getAttribute(name: string): string | null; click(): void };
+  const doc = (globalThis as unknown as { document: { querySelector(sel: string): Button | null } }).document;
+  const b = doc.querySelector('button[aria-label*="Turn on camera"], button[aria-label*="Turn off camera"]');
+  if (!b) return 'none';
+  if (/turn off camera/i.test(b.getAttribute('aria-label') || '')) return 'on';
+  if (b.disabled || b.getAttribute('aria-disabled') === 'true') return 'locked';
+  if (click) b.click();
+  return 'off';
+}
+
+/** At most this many times a call the bot turns its camera back on (someone who keeps turning it off wins);
+ *  after this many presses in a row that don't take, it only tries again every retryMs. */
+const CAMERA_TURN_ONS = 3;
+
+/** Every 15 s for the whole call, closes (or with closeTips off, only logs) the two Meet tips the camera brings
+ *  up on the bot's screen, which is
  *  what the video records: "Others may see your video differently" and "Camera might be blocked" (the dark
  *  logo frame looks covered to Meet). Only those: a Close elsewhere can mean "no" (a recording consent notice,
- *  a breakout-room move). Returns a stop function. Never throws. */
-export function dismissMeetPopups(page: Page, everyMs = 15_000): () => void {
+ *  a breakout-room move). With keepCameraOn, also turns the bot's camera (the logo) back on when it finds it
+ *  off. Returns a stop function. Never throws. */
+export function dismissMeetPopups(page: Page, everyMs = 15_000, keepCameraOn = false, settleMs = 2_000,
+  retryMs = 5 * 60_000, closeTips = true): () => void {
+  const seenTips = new Set<string>();  // with closeTips off: each tip logged once, not clicked
+  let stopped = false;  // a sweep under way when the bot leaves clicks nothing more
+  let busy = false;     // a slow sweep isn't overlapped by the next (two presses would turn it back off)
+  let camera = '';      // last camera state seen, logged on change (how Meet behaves, e.g. on a host's video lock)
+  let turnedOn = 0;
+  let failed = 0;
+  let retryAt = 0;
   const sweep = async () => {
+    // the logo tile: Meet turns the bot's camera off when the host blocks video, and doesn't turn it back on
+    // when video is allowed again, so the tile fell back to a letter avatar. A locked button is left alone.
+    if (keepCameraOn && turnedOn < CAMERA_TURN_ONS) {
+      const now = await page.evaluate(meetCamera, false);
+      if (now !== camera) console.log(`[bot] camera: ${now}`);
+      camera = now;
+      // on, locked or gone: the next "off" gets fresh tries (a turn-on that only took longer counts as one)
+      if (now !== 'off') failed = 0;
+      // a host lock that leaves the button enabled reads "off" too, so after the failures it keeps trying, slowly
+      else if (!stopped && (failed < CAMERA_TURN_ONS || Date.now() >= retryAt)) {
+        await page.evaluate(meetCamera, true);
+        await page.waitForTimeout(settleMs);
+        camera = await page.evaluate(meetCamera, false);
+        if (camera === 'on') {
+          failed = 0;
+          console.log(`[bot] turned its camera (the logo) back on (${++turnedOn}/${CAMERA_TURN_ONS})`);
+        } else if (++failed >= CAMERA_TURN_ONS) {
+          retryAt = Date.now() + retryMs;
+          if (failed === CAMERA_TURN_ONS) console.log(`[bot] camera: ${failed} presses didn't turn it on; trying every ${retryMs / 60_000} min`);
+        }
+      }
+    }
+    if (stopped) return;
     const tips = page.locator('[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"]')
       .filter({ hasText: /see your video differently|camera might be blocked/i });
+    if (!closeTips) {
+      for (const text of await tips.allInnerTexts().catch(() => [] as string[])) {
+        // only the tip's own words: a shared live region could also hold names or chat
+        const t = text.match(/see your video differently|camera might be blocked/i)?.[0] ?? '';
+        if (t && !seenTips.has(t)) { seenTips.add(t); console.log(`[bot] Meet camera tip shown (left open): ${t}`); }
+      }
+      return;
+    }
     // visible ones only, each on its own: one that can't be clicked mustn't block the rest every sweep
     const buttons = await tips.getByRole('button', { name: /^(got it|dismiss|close)$/i }).filter({ visible: true }).all();
     for (const b of buttons.slice(0, 5)) {
+      if (stopped) return;
       await b.click({ timeout: 2_000 }).then(() => console.log('[bot] closed a Meet camera tip')).catch(() => {});
     }
   };
-  const timer = setInterval(() => { sweep().catch(() => {}); }, everyMs);
-  return () => clearInterval(timer);
+  const timer = setInterval(() => {
+    if (busy) return;
+    busy = true;
+    sweep().catch(() => {}).finally(() => { busy = false; });
+  }, everyMs);
+  return () => { stopped = true; clearInterval(timer); };
 }

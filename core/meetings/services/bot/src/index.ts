@@ -37,7 +37,7 @@ import { createCaptureSignalRecorder, startBotLogSidecar, wrapTranscribeWithTap,
 import { uploadSignalTapes } from './signal-upload.js';
 import { createSttFaultReporter } from './stt-faults.js';
 import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, type BrowserSession, type SpeakController } from './capture-bridge.js';
-import { consentMessage, dismissMeetPopups, postMeetChat } from './neu-consent.js';
+import { consentMessage, dismissMeetPopups, logoBrowserArgs, postMeetChat } from './neu-consent.js';
 import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
 import type {
@@ -293,7 +293,9 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
         // neu-meet patch: tell everyone the call is recorded, once admitted; runs beside capture, never fails it
         const notice = consentMessage(inv, env);
         if (notice) void postMeetChat(sess.page, notice);
-        const stopTips = inv.platform === 'google_meet' ? dismissMeetPopups(sess.page) : () => {};
+        const stopTips = inv.platform === 'google_meet'
+          // tips left open for now: seen live, each tip closed was followed by the camera (the logo) going off
+          ? dismissMeetPopups(sess.page, undefined, logoBrowserArgs(inv, env).length > 0, undefined, undefined, /* closeTips */ false) : () => {};
         // stopped with capture, so nothing is clicked while the bot leaves
         return startCaptureBridge(sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity)
           .then((stop) => async () => { stopTips(); await stop(); }, (e) => { stopTips(); throw e; });

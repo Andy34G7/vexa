@@ -7,7 +7,7 @@ import { log } from "../_host";
 // page and nobody is heard, everyone has left. A wrong leave can't be undone (the meeting counts as served),
 // so anything unclear is "don't know", and the silence rule stays as the backstop.
 // ponytail: reads Meet's tiles; if Meet stops rendering them the check never fires (fails safe).
-export const EVERYONE_LEFT_MS = 2 * 60 * 1000;
+export const EVERYONE_LEFT_MS = 60 * 1000;
 
 /** "unknown: <why>" is never alone. */
 export type MeetPresence = "alone" | "others" | `unknown: ${string}`;
@@ -21,7 +21,12 @@ export function meetPresence(botName: string): MeetPresence {
   // the bot (its name in span.notranslate, as gmeet-speakers reads names). Two bots of the same name: the
   // other one's tile may be taken for ours, then ours counts as someone else, so neither leaves early.
   const tiles = Array.from(document.querySelectorAll("[data-participant-id]"));
-  const named = tiles.find((el) => !!botName && el.querySelector("span.notranslate")?.textContent?.trim() === botName);
+  // any of its name spans (seen live: the tile holds three, the bot's name in the second)
+  const namedAll = tiles.filter((el) => !!botName && Array.from(el.querySelectorAll("span.notranslate"))
+    .some((s) => s.textContent?.trim() === botName));
+  // two tiles named as the bot (someone with its name, or a second bot): can't tell which is ours
+  if (namedAll.length > 1 && !document.querySelector("[data-self-name]")) return "unknown: more than one tile has the bot's name";
+  const named = namedAll[0];
   const self = (document.querySelector("[data-self-name]")?.closest("[data-participant-id]") || named)
     ?.getAttribute("data-participant-id");
   if (!self) return "unknown: the bot's own tile isn't found";
@@ -38,6 +43,24 @@ export function meetPresence(botName: string): MeetPresence {
   return others ? "others" : "alone";
 }
 
+/** Runs in the Meet page: what the participant tiles hold, for the log while the check can't tell (names
+ *  shortened; ids cut to their tail). */
+export function meetTilesDebug(): string {
+  const tiles = Array.from(document.querySelectorAll("[data-participant-id]")).slice(0, 12).map((el) => ({
+    id: (el.getAttribute("data-participant-id") || "").slice(-10),
+    aria: (el.getAttribute("aria-label") || "").slice(0, 60),
+    names: Array.from(el.querySelectorAll("span.notranslate")).map((s) => (s.textContent || "").trim().slice(0, 30)).slice(0, 3),
+    marked: !!el.querySelector("[data-self-name]"),
+    nested: el.querySelectorAll("[data-participant-id]").length,
+    text: (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 80),
+  }));
+  const labels = Array.from(document.querySelectorAll("[aria-label]")).map((e) => e.getAttribute("aria-label") || "")
+    .filter((l) => /people|participant|everyone|only one|you're the/i.test(l)).slice(0, 8).map((l) => l.slice(0, 60));
+  const selfNames = Array.from(document.querySelectorAll("[data-self-name]"))
+    .map((e) => (e.getAttribute("data-self-name") || "").slice(0, 30)).slice(0, 3);
+  return JSON.stringify({ tiles, labels, selfNames });
+}
+
 export function startGoogleEveryoneLeftMonitor(
   page: Page,
   onEveryoneLeft: () => void | Promise<void>,
@@ -49,6 +72,7 @@ export function startGoogleEveryoneLeftMonitor(
   let busy = false;
   let done = false;
   let last: MeetPresence | null = null;  // logged on change
+  let dumpedAt = 0;
   const timer = setInterval(async () => {
     if (done || busy) return;
     busy = true;
@@ -58,6 +82,10 @@ export function startGoogleEveryoneLeftMonitor(
     if (done) return;
     if (state !== last) log(`everyone-left: ${state}${seenOther ? "" : " (nobody else seen yet)"}`);
     last = state;
+    if (state.startsWith("unknown") && Date.now() - dumpedAt > 60_000) {  // ponytail: diagnostic, drop once the DOM is known
+      dumpedAt = Date.now();
+      try { log(`everyone-left tiles: ${await page.evaluate(meetTilesDebug)}`); } catch { /* page closing */ }
+    }
     if (state === "others") seenOther = true;
     if (state !== "alone" || !seenOther) { since = null; return; }
     const now = Date.now();
