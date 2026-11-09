@@ -593,7 +593,13 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // getAuthenticatedBrowserArgs() is the minimal clean set remote-browser uses for signed-in
   // joins; getJoinBrowserArgs() adds the fake-device / autoplay flags the join lane needs. The
   // join args win on conflict (later wins in Chromium arg parsing).
-  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(),
+  // neu-meet patch: --incognito (in JOIN_BROWSER_ARGS) wipes stored cookies from the persistent
+  // context, so authenticated joins never see the restored session. Strip it when authenticated.
+  // (auth.smoke.test.ts already asserts "authenticated args must NOT be incognito".)
+  const joinArgs = inv.authenticated
+    ? getJoinBrowserArgs().filter(a => a !== '--incognito')
+    : getJoinBrowserArgs();
+  const args = [...getAuthenticatedBrowserArgs(), ...joinArgs,
     // neu-meet patch: fill the 1920x1080 display, so the video recording shows the meeting, not a small window
     ...(isVideoRecording(inv) ? ['--start-maximized', '--window-size=1920,1080', '--window-position=0,0'] : []),
     // neu-meet patch: the camera shows the logo frame (see neu-consent.ts)
