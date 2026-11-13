@@ -236,7 +236,10 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
 
   try {
     session = await launchBrowser(inv);                                   // L4 (O6/VM)
-    join = createBrowserJoinDriver(session.page, inv, Date.now, () => remoteAudioActivity.snapshot().lastRemoteAudioAt);
+    join = createBrowserJoinDriver(session.page, inv, Date.now, () => remoteAudioActivity.snapshot().lastRemoteAudioAt, () => {
+      const s = remoteAudioActivity.snapshot();
+      return { connected: s.streamsConnected, observedAt: s.streamsObservedAt, presentAt: s.streamsPresentAt };
+    });
     botPipeline = createBotPipeline(inv, transcript, {
       // When recording, tee every STT round-trip to <session>.stt.jsonl (the capture/STT/assembly bisect).
       transcribe: signalRecorder ? wrapTranscribeWithTap(createTranscribe(inv), signalRecorder.path) : undefined,

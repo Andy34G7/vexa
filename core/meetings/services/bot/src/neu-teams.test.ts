@@ -6,7 +6,8 @@ import type { Invocation } from './config.js';
 import type { Page } from '@vexa/remote-browser';
 import { consentMessage, logoBrowserArgs } from './neu-consent.js';
 import {
-  keepTeamsCameraOn, postTeamsChat, teamsCamera, TEAMS_CHAT_BOX, TEAMS_CHAT_BUTTON, TEAMS_CHAT_SEND,
+  keepTeamsCameraOn, postTeamsChat, remoteStreamsVeto, startTeamsEveryoneLeftMonitor, teamsCamera, teamsPresence, teamsTilesDebug,
+  TEAMS_CHAT_BOX, TEAMS_CHAT_BUTTON, TEAMS_CHAT_SEND, TEAMS_EVERYONE_LEFT_MS,
 } from './neu-teams.js';
 
 let failed = 0;
@@ -209,6 +210,98 @@ void (async () => {
       click: async () => { throw new Error('x'); }, fill: async () => { throw new Error('x'); }, press: async () => { throw new Error('x'); } }) }) } as unknown as Page;
   r = await quiet(() => postTeamsChat(broken, 'hi'));
   check('a page that throws on everything: unavailable, never a rejection', r.out === 'unavailable');
+
+  // ── 6.5e: leaving one minute after everyone else has left ─────────────────────────────────────────────
+  type Tile = { name: string; type?: string; outline?: boolean };
+  /** A Teams page with these participant tiles (the stream wrapper: the name in data-tid) and this text. */
+  const setPage = (tiles: Tile[], text = '') => {
+    (globalThis as unknown as { document: unknown }).document = {
+      body: { innerText: text },
+      querySelectorAll: (sel: string) => (sel === '[data-stream-type][data-tid]' ? tiles.map((t) => ({
+        getAttribute: (a: string) => (a === 'data-tid' ? t.name : a === 'data-stream-type' ? t.type ?? 'Video' : null),
+        querySelector: (s: string) => (s === '[data-tid="voice-level-stream-outline"]' && t.outline ? {} : null),
+      })) : []),
+    };
+  };
+  const NAME = 'Neu Notetaker';
+  const BOT: Tile = { name: NAME };
+  const ANA: Tile = { name: 'Ana Real' };
+  const presence = () => teamsPresence(NAME);
+  const unknown = () => presence().startsWith('unknown');
+  setPage([BOT, ANA]); check('presence: bot plus a guest -> others', presence() === 'others');
+  setPage([BOT]); check('presence: only the bot -> alone', presence() === 'alone');
+  setPage([BOT, { name: 'Ana Real', type: 'ScreenSharing' }]);
+  check('presence: a shared screen with no person tile beside the bot is unknown (someone is presenting)',
+    presence() === 'unknown: screen share');
+  setPage([BOT, { name: 'Ana Real', type: 'ScreenSharing' }, ANA]);
+  check('presence: the sharer\'s own tile is still someone', presence() === 'others');
+  setPage([BOT, { name: 'Backgrounds and effects' }]); check('presence: the effects preview tile is not a person', presence() === 'alone');
+  setPage([BOT, { name: 'Self-view' }]); check('presence: the self-view preview tile is not a person', presence() === 'alone');
+  setPage([BOT, { name: 'Previews Pat' }]); check('presence: a person whose name starts like a preview is someone', presence() === 'others');
+  setPage([BOT, { name: 'video-stream-2' }]); check('presence: an unrecognised tile counts as someone (never leaves early)', presence() === 'others');
+  setPage([{ name: `${NAME} (Guest)` }, ANA]); check('presence: a "(Guest)" suffix on the bot name is still the bot', presence() === 'others');
+  setPage([{ name: `${NAME} (Guest)` }]); check('presence: ... and alone with nobody else', presence() === 'alone');
+  setPage([]); check('presence: a layout with no tiles is unknown', unknown());
+  setPage([{ name: 'Ana', type: 'ScreenSharing' }]); check('presence: only a shared screen is unknown', unknown());
+  setPage([ANA, { name: 'Bo' }]); check("presence: the bot's tile not found is unknown", unknown());
+  setPage([BOT, { name: NAME }]); check('presence: two tiles with the bot name is unknown (never leaves early)', unknown());
+  setPage([BOT, { name: `${NAME} (Guest)` }]); check('presence: ... also with a suffix', unknown());
+  setPage([BOT]); check('presence: no bot name given is unknown', teamsPresence('').startsWith('unknown'));
+  setPage([BOT], 'Ana is waiting in the lobby'); check('presence: lobby banner is unknown', unknown());
+  setPage([BOT], 'Waiting to be admitted'); check('presence: waiting-to-be-admitted text is unknown', unknown());
+  setPage([BOT], 'Breakout rooms are open'); check('presence: breakout rooms are unknown', unknown());
+  setPage([BOT, { name: 'Ana Real', outline: true }]);
+  const dump = teamsTilesDebug(NAME);
+  check("tile log: no participant's name, only the shape", !dump.includes('Ana') && JSON.parse(dump).tiles.map((t: { named: boolean }) => t.named).join() === 'true,false'
+    && JSON.parse(dump).tiles[1].outline === true, dump);
+  delete (globalThis as unknown as { document?: unknown }).document;
+
+  /** The monitor over a page whose presence the test sets; heardAt is the last remote audio. */
+  const NO_STREAMS = () => ({ connected: 0, observedAt: Date.now(), presentAt: undefined as number | undefined });
+  const runMonitor = async (states: string[], stepMs: number, heardAt?: () => number | undefined,
+    streams: (() => { connected?: number; observedAt?: number; presentAt?: number } | undefined) = NO_STREAMS) => {
+    let cur = states[0];
+    const page = { evaluate: async () => { if (cur === 'error') throw new Error('closed'); return cur; } } as unknown as Page;
+    let fired = false;
+    const stop = startTeamsEveryoneLeftMonitor(page, () => { fired = true; }, { aloneMs: 100, pollMs: 10, lastHeardAt: heardAt, remoteStreams: streams });
+    for (const s of states) { cur = s; await sleep(stepMs); }
+    stop();
+    return fired;
+  };
+  const mon = (name: string, cond: boolean) => check(name, cond);
+  mon('monitor: someone else stays, no leave', !(await runMonitor(['others'], 250)));
+  mon('test_one_minute_rule: others, then only the bot for the window, leaves', await runMonitor(['others', 'alone'], 200));
+  mon('test_someone_else_never_joined: only the bot from the start, no leave', !(await runMonitor(['alone'], 300)));
+  mon('monitor: unknown after others, no leave', !(await runMonitor(['others', 'unknown: x'], 200)));
+  mon('monitor: page errors, no leave', !(await runMonitor(['others', 'error'], 200)));
+  mon('monitor: someone rejoins mid-window, no leave', !(await runMonitor(['others', 'alone', 'others', 'alone'], 60)));
+  mon('test_audio_veto: heard someone within the window, no leave', !(await runMonitor(['others', 'alone'], 150, () => Date.now() - 20)));
+  mon('test_audio_veto: no audio reading (capture down), no leave', !(await runMonitor(['others', 'alone'], 200, () => undefined)));
+  mon('monitor: heard long ago, leaves', await runMonitor(['others', 'alone'], 200, () => Date.now() - 10_000));
+  mon('monitor: stopped before the window ends, no leave', !(await runMonitor(['others', 'alone'], 30)));
+  mon('test_remote_streams_veto: only the bot tile, but remote streams still connected: no leave',
+    !(await runMonitor(['others', 'alone'], 200, undefined, () => ({ connected: 2, observedAt: Date.now(), presentAt: Date.now() }))));
+  mon('test_remote_streams_veto: no stream reading (the lane never reports it): no leave',
+    !(await runMonitor(['others', 'alone'], 200, undefined, () => undefined)));
+  mon('test_remote_streams_veto: a stale stream reading: no leave',
+    !(await runMonitor(['others', 'alone'], 200, undefined, () => ({ connected: 0, observedAt: Date.now() - 120_000 }))));
+  mon('test_remote_streams_veto: streams connected within the window (a talk-spurt gap): no leave',
+    !(await runMonitor(['others', 'alone'], 200, undefined, () => ({ connected: 0, observedAt: Date.now(), presentAt: Date.now() - 20 }))));
+  mon('test_remote_streams_veto: zero streams, none for longer than the window: leaves',
+    await runMonitor(['others', 'alone'], 200, undefined, () => ({ connected: 0, observedAt: Date.now(), presentAt: Date.now() - 10_000 })));
+  mon('monitor: the default window is one minute, its own constant', TEAMS_EVERYONE_LEFT_MS === 60_000);
+  const W = 60_000;
+  check('veto: nothing to read -> stay', remoteStreamsVeto(undefined, 1_000_000, W) !== null
+    && remoteStreamsVeto({}, 1_000_000, W) !== null);
+  check('veto: fresh zero, never seen connected -> backs the verdict', remoteStreamsVeto({ connected: 0, observedAt: 999_000 }, 1_000_000, W) === null);
+  check('veto: one stream connected -> stay', remoteStreamsVeto({ connected: 1, observedAt: 999_000, presentAt: 999_000 }, 1_000_000, W) !== null);
+  const lines: string[] = [];
+  const origLog = console.log;
+  console.log = (m: string) => { lines.push(String(m)); };
+  await runMonitor(['alone', 'others'], 30);
+  console.log = origLog;
+  check('log: "nobody else seen yet" only before someone was seen', lines.some((l) => l.includes('alone (nobody else seen yet)'))
+    && lines.some((l) => l.includes('everyone-left: others')) && !lines.some((l) => l.includes('others (nobody else seen yet)')));
 
   if (failed) { console.error(`\n${failed} check(s) failed`); process.exit(1); }
   console.log('\nneu-teams: all checks passed');

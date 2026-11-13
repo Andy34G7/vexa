@@ -10,7 +10,13 @@
  * and are checked in neu-teams.test.ts against fabricated DOM, not against a live meeting.
  */
 import type { Page } from '@vexa/remote-browser';
+import { DEFAULT_STREAM_PRESENCE_STALENESS_MS } from './aloneness.js';
 import { CAMERA_TURN_ONS } from './neu-consent.js';
+
+/** Teams' participant tile: the stream wrapper that carries the display name in data-tid, with the voice-level outline
+ *  nested below it. The same signal @vexa/teams-capture's speaker watcher keys on (teamsParticipantSelectors there);
+ *  copied, not imported: the bot does not depend on that package, and a page function is serialised by source anyway. */
+export const TEAMS_TILE_SELECTOR = '[data-stream-type][data-tid]';
 
 export type TeamsCameraState = 'on' | 'off' | 'locked' | 'none';
 
@@ -140,4 +146,127 @@ export async function postTeamsChat(page: Page, text: string, tries = 3): Promis
   }
   await page.mouse.move(960, 540).catch(() => {}); // off the toolbar, so it and its tooltip hide again
   return posted ? 'posted' : 'unavailable';
+}
+
+/** Leaving once everyone else has gone, as Meet's patch 0004 does. A wrong leave can't be undone (the meeting counts
+ *  as served and the bot isn't sent again), so anything unclear is "don't know". Its own window: never tied to
+ *  BOT_ALONE_SILENCE_WINDOW_MS (10 min, "nobody has spoken"), which stays as the backstop. */
+export const TEAMS_EVERYONE_LEFT_MS = 60 * 1000;
+
+/** "unknown: <why>" is never alone. */
+export type TeamsPresence = 'alone' | 'others' | `unknown: ${string}`;
+
+/** Runs in the Teams page (self-contained: Playwright sends its source). "alone" when the bot's own tile is on the
+ *  page and no other participant tile is. Read from the tiles, never by opening the roster (the bot reads the page, it
+ *  does not operate it), and a degraded layout that drops the tiles is exactly the "unknown" case. Unknown: no tiles,
+ *  the bot's tile not found or two tiles named as the bot, or lobby or breakout text on the page (the main room empties
+ *  while people are in their rooms; someone waiting in the lobby is not in the call yet but is about to be; a shared
+ *  screen with no person tile beside the bot's). Only
+ *  clear markers are taken for "not a person" (a screen-share stream, a tile named exactly as the effects or
+ *  self-view preview); a tile nobody recognises counts as someone, so the bot stays. */
+export function teamsPresence(botName: string): TeamsPresence {
+  type Tile = { getAttribute(name: string): string | null };
+  const doc = (globalThis as unknown as {
+    document: { body?: { innerText?: string }; querySelectorAll(sel: string): ArrayLike<Tile> };
+  }).document;
+  const text = doc.body?.innerText || '';
+  if (/breakout/i.test(text)) return 'unknown: breakout rooms';
+  if (/\blobby\b|waiting to (be admitted|join)|(is|are) waiting\b/i.test(text)) return 'unknown: lobby or waiting people';
+  const tiles = Array.from(doc.querySelectorAll('[data-stream-type][data-tid]'));
+  // a shared screen is a stream of its own, not a person
+  const people = tiles.filter((t) => !/screen|share|content/i.test(t.getAttribute('data-stream-type') || ''));
+  if (!people.length) return 'unknown: no participant tiles';
+  const nameOf = (t: Tile) => (t.getAttribute('data-tid') || '').trim();
+  // the bot's tile is the one named as the bot (a guest may carry a "(Guest)" style suffix)
+  const isBot = (t: Tile) => !!botName && (nameOf(t) === botName || (nameOf(t).startsWith(botName + ' (') && nameOf(t).endsWith(')')));
+  const bots = people.filter(isBot);
+  if (!bots.length) return "unknown: the bot's own tile isn't found";
+  if (bots.length > 1) return "unknown: more than one tile has the bot's name";
+  const notPerson = /^(self[-_ ]?(view|video)|preview|visual_effects|backgrounds and effects)$/i;
+  const others = people.filter((t) => t !== bots[0] && !notPerson.test(nameOf(t)));
+  if (others.length) return 'others';
+  // someone presenting from a tile the page did not render as a person: the share is proof of somebody
+  return tiles.length > people.length ? 'unknown: screen share' : 'alone';
+}
+
+/** What the capture lane last said about the remote streams (aloneness.ts `streamsConnected`, `streamsObservedAt`,
+ *  `streamsPresentAt`). The tiles can be a partial set while the page is still loading or degraded, so "only the bot's
+ *  tile" is not enough to leave: no remote stream may be connected either. */
+export interface RemoteStreamsReading { connected?: number; observedAt?: number; presentAt?: number }
+
+/** Why the streams do not back an "alone" verdict, or null when they do: a fresh reading of zero connected streams, none
+ *  seen connected within the window (a remote track flaps between talk spurts, so a zero alone is not enough). No reading
+ *  at all (the lane never reports it, or capture is down) is "don't know", so the bot stays. */
+export function remoteStreamsVeto(reading: RemoteStreamsReading | undefined, now: number, windowMs: number): string | null {
+  if (!reading || reading.connected === undefined || reading.observedAt === undefined) return 'no remote stream reading';
+  if (now - reading.observedAt > DEFAULT_STREAM_PRESENCE_STALENESS_MS) return 'remote stream reading is stale';
+  if (reading.connected > 0) return 'remote streams still connected';
+  if (reading.presentAt !== undefined && now - reading.presentAt < windowMs) return 'remote streams connected within the window';
+  return null;
+}
+
+/** Runs in the Teams page: the shape of the participant tiles, for the log while the check can't tell. No tile names
+ *  or text, which are participants' names: only the stream type, whether a tile holds the bot's name, and whether it
+ *  carries the voice-level outline. */
+export function teamsTilesDebug(botName: string): string {
+  type Tile = { getAttribute(name: string): string | null; querySelector(sel: string): unknown };
+  const doc = (globalThis as unknown as {
+    document: { body?: { innerText?: string }; querySelectorAll(sel: string): ArrayLike<Tile> };
+  }).document;
+  const text = doc.body?.innerText || '';
+  const tiles = Array.from(doc.querySelectorAll('[data-stream-type][data-tid]')).slice(0, 12).map((t) => ({
+    type: (t.getAttribute('data-stream-type') || '').slice(0, 20),
+    named: !!botName && (t.getAttribute('data-tid') || '').trim().startsWith(botName),
+    outline: !!t.querySelector('[data-tid="voice-level-stream-outline"]'),
+  }));
+  return JSON.stringify({ tiles, breakout: /breakout/i.test(text), lobby: /\blobby\b/i.test(text) });
+}
+
+export function startTeamsEveryoneLeftMonitor(
+  page: Page,
+  onEveryoneLeft: () => void | Promise<void>,
+  opts: {
+    aloneMs?: number; pollMs?: number; lastHeardAt?: () => number | undefined; botName?: string;
+    remoteStreams?: () => RemoteStreamsReading | undefined;
+  } = {},
+): () => void {
+  const aloneMs = opts.aloneMs ?? TEAMS_EVERYONE_LEFT_MS;
+  let seenOther = false;  // a bot that's early, before anyone joins, isn't "left alone" (Vexa's own rule covers that)
+  let since: number | null = null;
+  let busy = false;
+  let done = false;
+  let last: TeamsPresence | null = null;  // logged on change
+  let dumpedAt = 0;
+  const timer = setInterval(async () => {
+    if (done || busy) return;
+    busy = true;
+    let state: TeamsPresence = 'unknown: page error';
+    try { state = await page.evaluate(teamsPresence, opts.botName ?? ''); } catch { /* page closing: don't know */ }
+    busy = false;
+    if (done) return;
+    if (state === 'alone') {  // the tiles may be a partial set: the streams must say nobody is connected either
+      const why = remoteStreamsVeto(opts.remoteStreams?.(), Date.now(), aloneMs);
+      if (why) state = `unknown: ${why}`;
+    }
+    if (state === 'others') seenOther = true;  // before the log line, which would call this one "nobody else seen yet"
+    if (state !== last) console.log(`[bot] teams everyone-left: ${state}${seenOther ? '' : ' (nobody else seen yet)'}`);
+    last = state;
+    if (state.startsWith('unknown') && Date.now() - dumpedAt > 60_000) {  // diagnostic, drop once the DOM is known
+      dumpedAt = Date.now();
+      try { console.log(`[bot] teams everyone-left tiles: ${await page.evaluate(teamsTilesDebug, opts.botName ?? '')}`); } catch { /* page closing */ }
+    }
+    if (state !== 'alone' || !seenOther) { since = null; return; }
+    const now = Date.now();
+    since ??= now;
+    if (now - since < aloneMs) return;
+    if (opts.lastHeardAt) {  // nobody heard for the window either; no audio reading at all (capture down) is "don't know"
+      const heard = opts.lastHeardAt();
+      if (heard === undefined || now - heard < aloneMs) return;
+    }
+    done = true;
+    clearInterval(timer);
+    console.log(`[bot] Only the bot has been in the Teams meeting for ${Math.round((now - since) / 1000)}s, leaving`);
+    try { await onEveryoneLeft(); } catch { /* the orchestrator's leave logs its own failure */ }
+  }, opts.pollMs ?? 5000);
+  return () => { done = true; clearInterval(timer); };
 }
