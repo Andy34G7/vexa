@@ -534,7 +534,10 @@ async def request_bot(
     #     SECRET_KEY} (scoped userdata credentials — never the deployment's admin S3 creds; they
     #     ride the invocation env into the bot container, so their blast radius must stay the
     #     userdata prefix).
-    authenticated = env_flag("BOT_AUTHENTICATED", False)
+    # neu-meet patch: the stored session is the Google bot login, so it only makes sense on Meet.
+    # Teams and Zoom spawns stay anonymous (no restore, no 409 against a live Meet bot); this is the
+    # one function behind POST /bots and the auto-join sweep, so no caller can opt in.
+    authenticated = env_flag("BOT_AUTHENTICATED", False) and platform == "google_meet"
     auth_userdata_path: Optional[str] = None
     auth_s3: dict[str, Optional[str]] = {}
     if authenticated:
