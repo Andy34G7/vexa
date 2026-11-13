@@ -270,3 +270,72 @@ export function startTeamsEveryoneLeftMonitor(
   }, opts.pollMs ?? 5000);
   return () => { done = true; clearInterval(timer); };
 }
+
+/** A pop-up the bot may close: its dialog (by the words in it) and the one button in it that is a plain "dismiss".
+ *  Built from what Teams was seen to put over the recorded screen; add an entry only for a pop-up that was seen, with
+ *  the copy as captured. Nothing outside this list is ever clicked: a Close can mean "no". */
+export const TEAMS_POPUP_ALLOWLIST: ReadonlyArray<{ name: string; dialog: RegExp; button: RegExp }> = [
+  // "Are you sure you don't want audio or video?": the join handles it while joining, but it also comes up mid-call
+  // (the bot has no camera or mic permission prompt to answer), and it covers the grid on the recording
+  { name: 'audio-video confirm', dialog: /don.t want audio or video/i, button: /^continue without audio or video$/i },
+];
+
+/** A dialog about any of these is never touched, whatever else it says: closing it could change what is recorded, what
+ *  the host sees of the bot, or where the bot is (a recording or transcription notice, captions, a breakout move). */
+const NEVER_CLOSE = /record|transcri|caption|breakout|lobby|admit|remov|leav|end (the )?meeting|move you/i;
+
+/** Once at firstMs (8 s: a pop-up up at admission sits on the recording from its first frame), then every 15 s for the
+ *  whole call, closes the pop-ups on TEAMS_POPUP_ALLOWLIST: a named button inside a named dialog, each on its own (one
+ *  that can't be clicked must not block the rest every sweep). Dialogs off the list are left open and only counted in
+ *  the log, never quoted (a dialog can hold participants' names). With watchCamera (the logo is on), if the camera goes
+ *  off right after a close the sweep stops closing for the call, as Meet's patch 0006 does. Returns a stop function,
+ *  called with capture, so nothing is clicked while the bot leaves. Never throws. */
+export function dismissTeamsPopups(page: Page, everyMs = 15_000, watchCamera = false, firstMs = 8_000): () => void {
+  let stopped = false;
+  let busy = false;
+  let camera = '';
+  let closedAt = 0;          // when the sweep last closed a pop-up
+  let giveUp = false;        // the camera went off right after a close: stop closing for this call
+  let lastUnlisted = 0;      // dialogs on screen off the list, logged on change
+  const sweep = async () => {
+    if (watchCamera) {
+      const now = await page.evaluate(teamsCamera, false);
+      if (now === 'off' && camera === 'on' && closedAt && Date.now() - closedAt < everyMs * 1.5 && !giveUp) {
+        giveUp = true;
+        console.log('[bot] teams popups: camera went off right after a pop-up was closed: leaving pop-ups alone for this call');
+      }
+      camera = now;
+    }
+    if (stopped || giveUp) return;
+    const dialogs = page.locator('[role="dialog"], [role="alertdialog"]');
+    for (const entry of TEAMS_POPUP_ALLOWLIST) {
+      const buttons = await dialogs.filter({ hasText: entry.dialog }).filter({ hasNotText: NEVER_CLOSE })
+        .getByRole('button', { name: entry.button }).filter({ visible: true }).all();
+      for (const b of buttons.slice(0, 5)) {
+        if (stopped) return;
+        await b.click({ timeout: 2_000 }).then(() => {
+          closedAt = Date.now();
+          console.log(`[bot] closed a Teams pop-up (${entry.name})`);
+        }).catch(() => {});
+      }
+    }
+    let unlisted = dialogs.filter({ visible: true });
+    for (const entry of TEAMS_POPUP_ALLOWLIST) unlisted = unlisted.filter({ hasNotText: entry.dialog });
+    const n = await unlisted.count().catch(() => 0);
+    if (n !== lastUnlisted) {
+      lastUnlisted = n;
+      if (n) console.log(`[bot] teams popups: ${n} dialog(s) on screen that are not on the allowlist, left open`);
+    }
+  };
+  let warned = false;   // a failing sweep is logged once, not every 15 s
+  const tick = () => {
+    if (busy) return;
+    busy = true;
+    sweep().catch((e) => {
+      if (!warned) { warned = true; console.error(`[bot] teams popups: sweep failed (later failures not logged): ${String(e)}`); }
+    }).finally(() => { busy = false; });
+  };
+  const first = setTimeout(tick, firstMs);
+  const timer = setInterval(tick, everyMs);
+  return () => { stopped = true; clearTimeout(first); clearInterval(timer); };
+}

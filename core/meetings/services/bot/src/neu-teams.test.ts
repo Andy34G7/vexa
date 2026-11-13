@@ -6,7 +6,8 @@ import type { Invocation } from './config.js';
 import type { Page } from '@vexa/remote-browser';
 import { consentMessage, logoBrowserArgs } from './neu-consent.js';
 import {
-  keepTeamsCameraOn, postTeamsChat, remoteStreamsVeto, startTeamsEveryoneLeftMonitor, teamsCamera, teamsPresence, teamsTilesDebug,
+  dismissTeamsPopups, keepTeamsCameraOn, postTeamsChat, remoteStreamsVeto, startTeamsEveryoneLeftMonitor, teamsCamera, teamsPresence,
+  teamsTilesDebug,
   TEAMS_CHAT_BOX, TEAMS_CHAT_BUTTON, TEAMS_CHAT_SEND, TEAMS_EVERYONE_LEFT_MS,
 } from './neu-teams.js';
 
@@ -302,6 +303,118 @@ void (async () => {
   console.log = origLog;
   check('log: "nobody else seen yet" only before someone was seen', lines.some((l) => l.includes('alone (nobody else seen yet)'))
     && lines.some((l) => l.includes('everyone-left: others')) && !lines.some((l) => l.includes('others (nobody else seen yet)')));
+
+  // ── 6.5g: the pop-up sweep ──────────────────────────────────────────────────────────────────────────
+  type Dlg = { text: string; buttons: { name: string; stuck?: boolean }[] };
+  /** A Teams page with these dialogs on screen. Every click is recorded as "<dialog's first words> > <button>". */
+  const popupsPage = (dialogs: Dlg[], cam = { state: 'on' }) => {
+    const clicks: string[] = [];
+    type F = { has: RegExp[]; hasNot: RegExp[]; name?: RegExp };
+    const matching = (f: F) => dialogs.filter((d) => f.has.every((r) => r.test(d.text)) && f.hasNot.every((r) => !r.test(d.text)));
+    const loc = (f: F): unknown => ({
+      filter: (o: { hasText?: RegExp; hasNotText?: RegExp }) => loc({ ...f, has: o.hasText ? [...f.has, o.hasText] : f.has,
+        hasNot: o.hasNotText ? [...f.hasNot, o.hasNotText] : f.hasNot }),
+      getByRole: (_role: string, o: { name: RegExp }) => loc({ ...f, name: o.name }),
+      all: async () => matching(f).flatMap((d) => d.buttons.filter((b) => !f.name || f.name.test(b.name)).map((b) => ({
+        click: async () => {
+          if (b.stuck) throw new Error('covered');
+          clicks.push(`${d.text} > ${b.name}`);
+          dialogs.splice(dialogs.indexOf(d), 1);  // a closed dialog is gone
+        },
+      }))),
+      count: async () => matching(f).length,
+    });
+    const page = {
+      locator: () => loc({ has: [], hasNot: [] }),
+      evaluate: async () => cam.state,
+    } as unknown as Page;
+    return { page, clicks, cam };
+  };
+  const AV: Dlg = { text: "Are you sure you don't want audio or video?", buttons: [{ name: 'Continue without audio or video' }, { name: 'Close' }] };
+  const sweepFor = async (p: ReturnType<typeof popupsPage>, ms: number, watchCamera = false) => {
+    const out: string[] = [];
+    const orig = console.log;
+    console.log = (m: string) => { out.push(String(m)); };
+    const stop = dismissTeamsPopups(p.page, 10, watchCamera, 10_000);
+    await sleep(ms);
+    stop();
+    console.log = orig;
+    return out;
+  };
+  let pp = popupsPage([AV, { text: 'Recording has started. Close', buttons: [{ name: 'Close' }, { name: 'Dismiss' }] },
+    { text: 'Ana invited you to move to a breakout room', buttons: [{ name: 'Got it' }, { name: 'Continue without audio or video' }] },
+    { text: 'Rename yourself', buttons: [{ name: 'Got it' }] }]);
+  let popLines = await sweepFor(pp, 60);
+  check('test_only_allowlisted_dialogs_are_closed: the audio-video confirm is closed, by its named button',
+    pp.clicks.includes(`${AV.text} > Continue without audio or video`), JSON.stringify(pp.clicks));
+  check('... nothing else is clicked (its Close, a recording notice, a breakout move, an unlisted tip)',
+    pp.clicks.every((c) => c === `${AV.text} > Continue without audio or video`), JSON.stringify(pp.clicks));
+  check('... the unlisted dialogs are counted in the log, never quoted',
+    popLines.some((l) => l.includes('3 dialog(s) on screen that are not on the allowlist')) && !popLines.some((l) => /Ana|Rename|breakout/i.test(l)),
+    JSON.stringify(popLines));
+  pp = popupsPage([{ text: "Recording. Are you sure you don't want audio or video?", buttons: [{ name: 'Continue without audio or video' }] }]);
+  await sweepFor(pp, 60);
+  check('test_only_allowlisted_dialogs_are_closed: a listed dialog that is also about recording is left alone', pp.clicks.length === 0, JSON.stringify(pp.clicks));
+  pp = popupsPage([]);
+  popLines = await sweepFor(pp, 40);
+  check('no dialogs: nothing clicked, nothing logged', pp.clicks.length === 0 && popLines.length === 0, JSON.stringify(popLines));
+
+  pp = popupsPage([{ text: AV.text, buttons: [{ name: 'Continue without audio or video', stuck: true }] },
+    { text: AV.text + ' (2)', buttons: [{ name: 'Continue without audio or video' }] }]);
+  await sweepFor(pp, 60);
+  check("test_unclickable_button_does_not_block_the_rest: the next dialog's button is still pressed, the stuck one never recorded",
+    pp.clicks.length >= 1 && pp.clicks.every((c) => c.includes('(2)')), JSON.stringify(pp.clicks));
+
+  pp = popupsPage([AV]);
+  const stopIt = dismissTeamsPopups(pp.page, 10, false, 10_000);
+  await sleep(35);
+  stopIt();
+  const clicksAtStop = pp.clicks.length;
+  await sleep(50);
+  check('test_stops_when_capture_stops: no clicks after stop', clicksAtStop >= 1 && pp.clicks.length === clicksAtStop, `${clicksAtStop} -> ${pp.clicks.length}`);
+  pp = popupsPage([AV]);
+  const stoppedEarly = dismissTeamsPopups(pp.page, 10_000, false, 30);
+  stoppedEarly();
+  await sleep(60);
+  check('test_stops_when_capture_stops: stopped before firstMs, no early sweep', pp.clicks.length === 0, JSON.stringify(pp.clicks));
+  pp = popupsPage([AV]);
+  const early = dismissTeamsPopups(pp.page, 10_000, false, 15);
+  await sleep(60);
+  early();
+  check('an early sweep at firstMs, before the first 15 s tick', pp.clicks.length === 1, JSON.stringify(pp.clicks));
+
+  // the camera: it goes off right after a close -> the sweep stops closing for the call
+  pp = popupsPage([AV]);
+  const popCam = pp.cam;
+  const origClick = pp.clicks.push.bind(pp.clicks);
+  pp.clicks.push = (...a: string[]) => { popCam.state = 'off'; return origClick(...a); };  // the close turns the camera off
+  popLines = await sweepFor(pp, 150, true);
+  check('test_stops_after_camera_drops_following_a_close: closed once, then left alone for the call',
+    pp.clicks.length === 1 && popLines.some((l) => l.includes('leaving pop-ups alone for this call')), JSON.stringify({ clicks: pp.clicks, popLines }));
+  pp = popupsPage([AV], { state: 'off' });
+  await sweepFor(pp, 60, true);
+  check('a camera that was already off before any close does not stop the sweep', pp.clicks.length >= 1, JSON.stringify(pp.clicks));
+  pp = popupsPage([AV]);
+  await sweepFor(pp, 60, false);
+  check('with the logo off the camera is not watched', pp.clicks.length >= 1);
+  {
+    // a page that throws on everything: nothing escapes the sweep as a rejection, and the failure is logged once
+    const errs: string[] = [];
+    const escaped: unknown[] = [];
+    const origErr = console.error;
+    const onRejection = (e: unknown) => { escaped.push(e); };
+    process.on('unhandledRejection', onRejection);
+    console.error = (m: string) => { errs.push(String(m)); };
+    const throwing = { locator: () => { throw new Error('page closed'); }, evaluate: async () => { throw new Error('page closed'); } } as unknown as Page;
+    const stopThrowing = dismissTeamsPopups(throwing, 10, true, 10);
+    await sleep(80);
+    stopThrowing();
+    await sleep(20);
+    console.error = origErr;
+    process.off('unhandledRejection', onRejection);
+    check('a page that throws: no rejection escapes the sweep', escaped.length === 0, JSON.stringify(escaped.map(String)));
+    check('... and the failure is logged once, not on every tick', errs.length === 1 && errs[0].includes('page closed'), JSON.stringify(errs));
+  }
 
   if (failed) { console.error(`\n${failed} check(s) failed`); process.exit(1); }
   console.log('\nneu-teams: all checks passed');

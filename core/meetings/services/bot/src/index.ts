@@ -38,7 +38,7 @@ import { uploadSignalTapes } from './signal-upload.js';
 import { createSttFaultReporter } from './stt-faults.js';
 import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, type BrowserSession, type SpeakController } from './capture-bridge.js';
 import { consentMessage, dismissMeetPopups, logoBrowserArgs, postMeetChat } from './neu-consent.js';
-import { keepTeamsCameraOn, postTeamsChat } from './neu-teams.js';
+import { dismissTeamsPopups, keepTeamsCameraOn, postTeamsChat } from './neu-teams.js';
 import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
 import type {
@@ -301,12 +301,14 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
         const stopTips = inv.platform === 'google_meet'
           // the "Camera might be blocked" tip is left open: seen live, closing it turned the camera (the logo) off
           ? dismissMeetPopups(sess.page, undefined, logoBrowserArgs(inv, env).length > 0, undefined, undefined, /* closeTips */ false) : () => {};
-        // Teams: the logo camera kept on, as Meet's sweep does
-        const stopTeamsCamera = inv.platform === 'teams' && logoBrowserArgs(inv, env).length > 0
-          ? keepTeamsCameraOn(sess.page) : () => {};
+        // Teams: the logo camera kept on, as Meet's sweep does, and the allowlisted pop-ups closed
+        const logoOn = logoBrowserArgs(inv, env).length > 0;
+        const stopTeamsCamera = inv.platform === 'teams' && logoOn ? keepTeamsCameraOn(sess.page) : () => {};
+        const stopTeamsPopups = inv.platform === 'teams' ? dismissTeamsPopups(sess.page, undefined, logoOn) : () => {};
+        const stopSweeps = () => { stopTips(); stopTeamsCamera(); stopTeamsPopups(); };
         // stopped with capture, so nothing is clicked while the bot leaves
         return startCaptureBridge(sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity)
-          .then((stop) => async () => { stopTips(); stopTeamsCamera(); await stop(); }, (e) => { stopTips(); stopTeamsCamera(); throw e; });
+          .then((stop) => async () => { stopSweeps(); await stop(); }, (e) => { stopSweeps(); throw e; });
       },
       startRecording: rec ? async () => {                                                    // MediaRecorder → recording.v1
         const stopAudio = await startRecording(sess.page, inv, rec);
