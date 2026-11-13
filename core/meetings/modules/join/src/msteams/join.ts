@@ -6,6 +6,7 @@ import {
   teamsContinueWithoutMediaSelectors,
   teamsJoinButtonSelectors,
   teamsCameraButtonSelectors,
+  teamsCameraTurnOnSelectors,
   teamsVideoOptionsButtonSelectors,
   teamsNameInputSelectors,
   teamsComputerAudioRadioSelectors,
@@ -158,6 +159,47 @@ async function waitForTeamsPreJoinReadiness(
   return false;
 }
 
+/**
+ * neu-meet patch: the logo camera is off on Teams. With it on, the Teams media session failed 40-60 s after
+ * admission (h264 BUNDLE codec collision, then MediaCreateAnswer) in a live call; with the camera off the bot
+ * stayed 6+ minutes clean. The bot's browser gets no fake camera on Teams either (logoBrowserArgs, Google Meet
+ * only). Turn this on again only together with that, once the failure is understood.
+ */
+export const TEAMS_LOGO_CAMERA = false;
+
+/** Whether the Teams pre-join leaves the camera on: only for the logo, and only while TEAMS_LOGO_CAMERA allows it. */
+export function teamsPrejoinKeepsCamera(env: NodeJS.ProcessEnv = process.env): boolean {
+  return TEAMS_LOGO_CAMERA && !!env.VEXA_BOT_LOGO_FILE;
+}
+
+/**
+ * neu-meet patch: the pre-join camera. Default (as upstream): turned off, to be unobtrusive. With keepOn the
+ * camera stays on (the logo frame): nothing is pressed when it is already on, and it is turned on if the
+ * pre-join shows it off.
+ */
+export async function setTeamsPrejoinCamera(page: Page, keepOn: boolean): Promise<void> {
+  if (!keepOn) {
+    // Turn camera off to be unobtrusive
+    try {
+      const cameraButton = page.locator(teamsCameraButtonSelectors[0]);
+      await cameraButton.waitFor({ timeout: 5000 });
+      await cameraButton.click();
+      log("✅ Camera turned off");
+    } catch (error) {
+      log("ℹ️ Camera button not found or already off");
+    }
+    return;
+  }
+  try {
+    const turnOn = page.locator(teamsCameraTurnOnSelectors.join(", ")).first();
+    await turnOn.waitFor({ timeout: 3000 });
+    await turnOn.click();
+    log("✅ Camera turned on (logo)");
+  } catch (error) {
+    log("ℹ️ No 'turn on camera' button: camera already on or not found, leaving it");
+  }
+}
+
 export async function joinMicrosoftTeams(
   page: Page,
   meetingUrl: string,
@@ -202,15 +244,7 @@ export async function joinMicrosoftTeams(
   // We must configure all of these before clicking "Join now" in Step 6.
 
   log("Step 3: Camera handling...");
-  // Turn camera off to be unobtrusive
-  try {
-    const cameraButton = page.locator(teamsCameraButtonSelectors[0]);
-    await cameraButton.waitFor({ timeout: 5000 });
-    await cameraButton.click();
-    log("✅ Camera turned off");
-  } catch (error) {
-    log("ℹ️ Camera button not found or already off");
-  }
+  await setTeamsPrejoinCamera(page, teamsPrejoinKeepsCamera());
 
   log("Step 4: Trying to set display name...");
   try {

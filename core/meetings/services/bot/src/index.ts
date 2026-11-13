@@ -38,6 +38,7 @@ import { uploadSignalTapes } from './signal-upload.js';
 import { createSttFaultReporter } from './stt-faults.js';
 import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, type BrowserSession, type SpeakController } from './capture-bridge.js';
 import { consentMessage, dismissMeetPopups, logoBrowserArgs, postMeetChat } from './neu-consent.js';
+import { keepTeamsCameraOn } from './neu-teams.js';
 import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
 import type {
@@ -296,9 +297,12 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
         const stopTips = inv.platform === 'google_meet'
           // the "Camera might be blocked" tip is left open: seen live, closing it turned the camera (the logo) off
           ? dismissMeetPopups(sess.page, undefined, logoBrowserArgs(inv, env).length > 0, undefined, undefined, /* closeTips */ false) : () => {};
+        // Teams: the logo camera kept on, as Meet's sweep does
+        const stopTeamsCamera = inv.platform === 'teams' && logoBrowserArgs(inv, env).length > 0
+          ? keepTeamsCameraOn(sess.page) : () => {};
         // stopped with capture, so nothing is clicked while the bot leaves
         return startCaptureBridge(sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity)
-          .then((stop) => async () => { stopTips(); await stop(); }, (e) => { stopTips(); throw e; });
+          .then((stop) => async () => { stopTips(); stopTeamsCamera(); await stop(); }, (e) => { stopTips(); stopTeamsCamera(); throw e; });
       },
       startRecording: rec ? async () => {                                                    // MediaRecorder → recording.v1
         const stopAudio = await startRecording(sess.page, inv, rec);

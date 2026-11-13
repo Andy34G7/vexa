@@ -179,6 +179,15 @@ export const teamsCameraButtonSelectors: string[] = [
   'button[aria-label*="Turn video on"]'
 ];
 
+// neu-meet patch: the same buttons when the camera is OFF (their label offers to turn it on). With the logo
+// frame (VEXA_BOT_LOGO_FILE) the bot keeps its camera on, so these are the only camera buttons it presses.
+export const teamsCameraTurnOnSelectors: string[] = [
+  'button[aria-label*="Turn on camera"]',
+  'button[aria-label*="Turn camera on"]',
+  'button[aria-label*="Turn on video"]',
+  'button[aria-label*="Turn video on"]'
+];
+
 export const teamsVideoOptionsButtonSelectors: string[] = [
   'button[aria-label*="Open video options"]',
   'button[aria-label*="open video options"]',
