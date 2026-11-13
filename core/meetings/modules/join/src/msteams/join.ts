@@ -14,6 +14,8 @@ import {
   teamsSpeakerEnableSelectors,
   teamsSpeakerDisableSelectors
 } from "./selectors";
+import { AdmissionError } from "../shared/admission";
+import { classifyTeamsRefusal } from "./refusal";
 import { dismissTeamsAvConfirmModal, isTeamsAvConfirmModalVisible } from "./modals";
 import {
   authRedirectError,
@@ -157,6 +159,27 @@ async function waitForTeamsPreJoinReadiness(
   if (offMeeting) throw offMeeting;
   log(`⚠️ Timed out waiting for Teams pre-join readiness after ${timeoutMs}ms (url=${redactUrl(finalUrl)})`);
   return false;
+}
+
+/**
+ * neu-meet patch: knock again after Teams refused a knock transiently (refusal.ts). Every knock does the whole join
+ * again, navigating to the meeting link, as Meet's does: the reload clears the refusal dialog or banner, so the next
+ * admission wait does not start on its text and fail at once, and the pre-join is configured again (camera, name,
+ * audio). The caller waits for admission again with the lobby budget that is left.
+ */
+export async function rejoinTeams(
+  page: Page,
+  meetingUrl: string,
+  botName: string,
+  botConfig: BotConfig
+): Promise<void> {
+  // a host's denial may be on screen by now: it is final, so the page is not reloaded over it
+  const refusal = await classifyTeamsRefusal(page);
+  if (refusal?.kind === "denial") {
+    log(`🚨 Not knocking again: ${refusal.evidence}`);
+    throw new AdmissionError("denial", "Bot admission was rejected by meeting admin");
+  }
+  await joinMicrosoftTeams(page, meetingUrl, botName, botConfig);
 }
 
 /**

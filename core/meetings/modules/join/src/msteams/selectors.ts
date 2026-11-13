@@ -56,7 +56,13 @@ export const teamsWaitingRoomIndicators: string[] = [
   'text="Unable to join"'
 ];
 
-export const teamsRejectionIndicators: string[] = [
+// neu-meet patch: refusals come in two kinds, and only one may be knocked on again.
+//   - teamsHostDenialIndicators: a host's decision ("Sorry, but you were denied"). Final: knocking again would
+//     only pester the host.
+//   - teamsTransientFailureIndicators: Teams or the network failing the join ("Unable to join", "Connection
+//     failed", "Join failed"). Upstream reported these as a host denial; the bot knocks again (msteams/refusal.ts).
+// Copy that is in neither list is not read as transient: an unknown refusal is final.
+export const teamsHostDenialIndicators: string[] = [
   // Primary rejection message
   'text="Sorry, but you were denied"',
   'text=Sorry, but you were denied',
@@ -72,24 +78,33 @@ export const teamsRejectionIndicators: string[] = [
   'text=Request denied',
   'text="Admission denied"',
   'text=Admission denied',
+
+  // Rejection dialog elements
+  '[role="dialog"]:has-text("denied")',
+  '[role="alertdialog"]:has-text("denied")',
+
+  // NOTE: Be very specific here — broad selectors like button:has-text("OK"),
+  // button[data-tid*="retry"], or [class*="error"] cause false positives on
+  // Teams pre-join/lobby screens. Only include text-based denied indicators.
+  'button[aria-label*="denied"]'
+];
+
+export const teamsTransientFailureIndicators: string[] = [
   'text="Unable to join"',
   'text=Unable to join',
   'text="Connection failed"',
   'text=Connection failed',
   'text="Join failed"',
-  'text=Join failed',
+  'text=Join failed'
 
-  // Rejection dialog elements
-  '[role="dialog"]:has-text("denied")',
-  '[role="alertdialog"]:has-text("denied")',
-  '[role="dialog"]:has-text("failed")',
-  '[role="alertdialog"]:has-text("failed")',
+  // NOTE: no generic `[role="dialog"]:has-text("failed")`. It is read on every lobby tick, and any unrelated dialog
+  // with "failed" in it (a camera or fake-device failure, say) would re-navigate and re-knock a join that is fine.
+];
 
-  // Rejection button patterns that indicate failure/retry scenarios
-  // NOTE: Be very specific here — broad selectors like button:has-text("OK"),
-  // button[data-tid*="retry"], or [class*="error"] cause false positives on
-  // Teams pre-join/lobby screens. Only include text-based denied indicators.
-  'button[aria-label*="denied"]'
+// Every refusal above, for callers that only need the union. The kind is decided in refusal.ts.
+export const teamsRejectionIndicators: string[] = [
+  ...teamsHostDenialIndicators,
+  ...teamsTransientFailureIndicators,
 ];
 
 // Teams removal/error state indicators.

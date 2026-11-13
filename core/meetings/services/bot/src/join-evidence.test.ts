@@ -215,6 +215,17 @@ check(
   classifyJoinFailure('rejected', { detail: 'google_meet_join_refused: Google Meet refused the join on 3 of 3 knocks', reachedLobby: false }) === 'awaiting_admission_rejected',
 );
 check(
+  'Teams failing the knock on every try is exogenous, not the host declining',
+  attributeJoinFailure(
+    'awaiting_admission_rejected',
+    'teams_join_refused: Microsoft Teams refused the join on 3 of 3 knocks (Teams showed "Unable to join"); no host denied the bot',
+  ) === 'exogenous_platform',
+);
+check(
+  'a host denial on Teams stays the host declining',
+  attributeJoinFailure('awaiting_admission_rejected', 'Bot admission was rejected by meeting admin') === 'host_action',
+);
+check(
   'a captcha wall is exogenous, not the host declining',
   attributeJoinFailure('awaiting_admission_rejected', 'reCAPTCHA challenge presented') === 'exogenous_platform',
 );
