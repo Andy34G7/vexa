@@ -92,9 +92,19 @@ export const teamsRejectionIndicators: string[] = [
   'button[aria-label*="denied"]'
 ];
 
-// Teams removal/error state indicators
-export const teamsRemovalIndicators: string[] = [
-  // Strong removal/error messages
+// Teams removal/error state indicators.
+//
+// neu-meet patch: split by how much evidence each needs, because a wrong leave can't be undone (the meeting
+// counts as served and the bot isn't sent again):
+//   - teamsRemovedIndicators: the host's removal text. Trusted on its own.
+//   - teamsCallEndedIndicators: the call is over (host ended it for all, or the bot left). The same words can sit
+//     in a chat line or a toast while the call goes on, so they count only once the in-call toolbar is gone.
+//   - teamsConnectionBlipIndicators: can be a network blip (the same false-positive class #600 documents for
+//     alerts). Same rule: only with the toolbar gone.
+// Copy is authored from Teams' English web client, not captured: take the real screens with the bot's screenshot
+// helper before trusting a new string.
+export const teamsRemovedIndicators: string[] = [
+  // Strong removal messages
   'text="You\'ve been removed from this meeting"',
   'text=You\'ve been removed from this meeting',
   'text=You’ve been removed from this meeting', // typographic apostrophe (live Teams copy)
@@ -102,16 +112,34 @@ export const teamsRemovalIndicators: string[] = [
   'text=You have been removed from this meeting',
   'text="Removed from meeting"',
   'text=Removed from meeting',
+];
 
-  // Error states
+export const teamsCallEndedIndicators: string[] = [
+  // Upstream's own end states
   'text="Meeting ended"',
   'text=Meeting ended',
   'text="Call ended"',
   'text=Call ended',
+  // What the host's "End meeting" (for all) leaves a guest on: "The meeting has ended" / "This meeting has ended"
+  'text=meeting has ended',
+  // What the bot's own leave, or a drop it did not ask for, leaves: "You left the meeting" (either apostrophe)
+  'text=You left the meeting',
+  'text=You\'ve left the meeting',
+  'text=You’ve left the meeting',
+];
+
+export const teamsConnectionBlipIndicators: string[] = [
   'text="Connection lost"',
   'text=Connection lost',
   'text="Unable to connect"',
   'text=Unable to connect'
+];
+
+// Every state above, for callers that only need the union. Removal itself is decided in removal.ts.
+export const teamsRemovalIndicators: string[] = [
+  ...teamsRemovedIndicators,
+  ...teamsCallEndedIndicators,
+  ...teamsConnectionBlipIndicators,
 
   // NOTE (#600): no generic role/class catch-alls here. `[role="alert"]`,
   // `[role="alertdialog"]`, `.error-message`, `.connection-error` and
@@ -121,6 +149,13 @@ export const teamsRemovalIndicators: string[] = [
   // false removal → self-leave → `completed(evicted)`, no transcript. The
   // removal signal is the removal/"meeting ended" TEXT above, which is
   // trustworthy; keep this list text-only.
+];
+
+// The in-call toolbar's hang-up button: there only while the call is on. Narrower than
+// teamsInitialAdmissionIndicators (which also takes any "Leave" label a post-call screen may carry).
+export const teamsInCallToolbarIndicators: string[] = [
+  'button[id="hangup-button"]',
+  'button[data-tid="hangup-main-btn"]'
 ];
 
 // Teams UI interaction selectors
