@@ -38,7 +38,7 @@ import { uploadSignalTapes } from './signal-upload.js';
 import { createSttFaultReporter } from './stt-faults.js';
 import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, type BrowserSession, type SpeakController } from './capture-bridge.js';
 import { consentMessage, dismissMeetPopups, logoBrowserArgs, postMeetChat } from './neu-consent.js';
-import { keepTeamsCameraOn } from './neu-teams.js';
+import { keepTeamsCameraOn, postTeamsChat } from './neu-teams.js';
 import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
 import type {
@@ -293,7 +293,8 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
       startCapture: () => {                                                                  // on the live meeting page
         // neu-meet patch: tell everyone the call is recorded, once admitted; runs beside capture, never fails it
         const notice = consentMessage(inv, env);
-        if (notice) void postMeetChat(sess.page, notice);
+        // (Teams: best effort, the call is recorded whether or not the chat takes it, see postTeamsChat)
+        if (notice) void (inv.platform === 'teams' ? postTeamsChat(sess.page, notice) : postMeetChat(sess.page, notice));
         const stopTips = inv.platform === 'google_meet'
           // the "Camera might be blocked" tip is left open: seen live, closing it turned the camera (the logo) off
           ? dismissMeetPopups(sess.page, undefined, logoBrowserArgs(inv, env).length > 0, undefined, undefined, /* closeTips */ false) : () => {};

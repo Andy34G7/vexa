@@ -4,8 +4,10 @@
  */
 import type { Invocation } from './config.js';
 import type { Page } from '@vexa/remote-browser';
-import { logoBrowserArgs } from './neu-consent.js';
-import { keepTeamsCameraOn, teamsCamera } from './neu-teams.js';
+import { consentMessage, logoBrowserArgs } from './neu-consent.js';
+import {
+  keepTeamsCameraOn, postTeamsChat, teamsCamera, TEAMS_CHAT_BOX, TEAMS_CHAT_BUTTON, TEAMS_CHAT_SEND,
+} from './neu-teams.js';
 
 let failed = 0;
 const check = (name: string, cond: boolean, detail = '') => {
@@ -134,6 +136,79 @@ void (async () => {
   await sleep(60);
   stopEarly();
   check('sweep: an early sweep at firstMs, before the first 15 s tick', c.st.presses === 1, JSON.stringify(c.st));
+
+  // ── 6.5c: the consent notice, best effort ──────────────────────────────────────────────────────────
+  /** A Teams call: a chat button that toggles the panel, a compose box (absent for a guest chat is off for) and a
+   *  send button. sendFails: Send does nothing, so the box stays full. */
+  const fakeTeams = ({ chat = 'on' as 'on' | 'blocked', sendFails = false, sendButton = true } = {}) => {
+    const st = { open: false, value: '', sent: [] as string[], opens: 0, closes: 0, sendTries: 0 };
+    const fail = (what: string) => Promise.reject(new Error(`timeout: ${what}`));
+    const doSend = () => { st.sendTries++; if (!sendFails) { st.sent.push(st.value); st.value = ''; } };
+    const page = {
+      waitForTimeout: async () => {},
+      mouse: { move: async () => {} },
+      waitForFunction: async () => (st.value ? fail('box still full') : undefined),
+      locator: (sel: string) => ({
+        first: () => sel === TEAMS_CHAT_BUTTON ? {
+          getAttribute: async (a: string) => (a === 'aria-pressed' ? String(st.open) : null),
+          click: async () => { st.open ? st.closes++ : st.opens++; st.open = !st.open; },
+        } : sel === TEAMS_CHAT_BOX ? {
+          isVisible: async () => st.open && chat === 'on',
+          fill: async (t: string) => (st.open && chat === 'on' ? void (st.value = t) : fail('fill')),
+          press: async () => doSend(),
+        } : sel === TEAMS_CHAT_SEND ? {
+          isVisible: async () => st.open && chat === 'on' && sendButton,
+          click: async () => doSend(),
+        } : { isVisible: async () => false },
+      }),
+    } as unknown as Page;
+    return { page, st };
+  };
+  const quiet = async <T>(run: () => Promise<T>) => {  // the notice's own log lines are asserted, not shown
+    const lines: string[] = [];
+    const o = { log: console.log, error: console.error };
+    console.log = (m: string) => { lines.push(String(m)); };
+    console.error = (m: string) => { lines.push(String(m)); };
+    try { return { out: await run(), lines }; } finally { console.log = o.log; console.error = o.error; }
+  };
+  let t = fakeTeams();
+  let r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('test_posts_once_and_closes_the_panel', r.out === 'posted' && t.st.sent.length === 1 && t.st.sent[0] === 'hi'
+    && !t.st.open && t.st.opens === 1 && t.st.closes === 1, JSON.stringify(t.st));
+  t = fakeTeams({ sendButton: false });
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('posts with Enter when there is no send button', r.out === 'posted' && t.st.sent.length === 1, JSON.stringify(t.st));
+  t = fakeTeams({ chat: 'blocked' });
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('test_guest_chat_blocked_returns_unavailable_without_throwing',
+    r.out === 'unavailable' && !t.st.sent.length && !t.st.open, JSON.stringify({ out: r.out, ...t.st }));
+  check('... and says so once, naming what stands in for the notice',
+    r.lines.filter((l) => l.includes('chat unavailable on Teams; recording continues, the bot name is the notice')).length === 1,
+    JSON.stringify(r.lines));
+  t = fakeTeams({ sendFails: true });
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('test_send_failure_retries_three_times_then_unavailable', r.out === 'unavailable' && t.st.sendTries === 3 && !t.st.open,
+    JSON.stringify({ out: r.out, ...t.st }));
+  t = fakeTeams();
+  t.st.open = true; // the panel was already open (the chat reader): leave it that way
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('test_already_open_panel_stays_open', r.out === 'posted' && t.st.open && t.st.opens === 0 && t.st.closes === 0, JSON.stringify(t.st));
+  const sendsAfter = fakeTeams({ chat: 'blocked' });
+  sendsAfter.st.open = true;
+  r = await quiet(() => postTeamsChat(sendsAfter.page, 'hi'));
+  check('... also when the notice could not be posted', r.out === 'unavailable' && sendsAfter.st.open && sendsAfter.st.closes === 0);
+  check('test_consent_message_empty_env_means_off: Teams',
+    consentMessage(inv('teams'), { VEXA_CONSENT_MESSAGE: '  ' }) === '' && consentMessage(inv('teams'), {}) === '');
+  check('... set: the same env text as Meet, trimmed', consentMessage(inv('teams'), { VEXA_CONSENT_MESSAGE: ' Recording. ' }) === 'Recording.');
+  check('... still off for Zoom and Jitsi', consentMessage(inv('zoom'), { VEXA_CONSENT_MESSAGE: 'x' }) === ''
+    && consentMessage(inv('jitsi'), { VEXA_CONSENT_MESSAGE: 'x' }) === '');
+  // a page that throws on everything: never rejects
+  const broken = { waitForTimeout: async () => { throw new Error('x'); }, mouse: { move: async () => { throw new Error('x'); } },
+    waitForFunction: async () => { throw new Error('x'); },
+    locator: () => ({ first: () => ({ getAttribute: async () => { throw new Error('x'); }, isVisible: async () => { throw new Error('x'); },
+      click: async () => { throw new Error('x'); }, fill: async () => { throw new Error('x'); }, press: async () => { throw new Error('x'); } }) }) } as unknown as Page;
+  r = await quiet(() => postTeamsChat(broken, 'hi'));
+  check('a page that throws on everything: unavailable, never a rejection', r.out === 'unavailable');
 
   if (failed) { console.error(`\n${failed} check(s) failed`); process.exit(1); }
   console.log('\nneu-teams: all checks passed');

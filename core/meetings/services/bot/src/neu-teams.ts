@@ -84,3 +84,60 @@ export function keepTeamsCameraOn(page: Page, everyMs = 15_000, settleMs = 2_000
   const timer = setInterval(tick, everyMs);
   return () => { stopped = true; clearTimeout(first); clearInterval(timer); };
 }
+
+// :visible, so a hidden or off-screen control with "chat" in its label is never the one picked
+export const TEAMS_CHAT_BUTTON = [
+  'button#chat-button', 'button[data-tid="toggle-chat"]', 'button[aria-label="Chat" i]', 'button[aria-label^="Chat (" i]',
+  'button[aria-label*="Show conversation" i]', 'button[aria-label*="Open chat" i]',
+].map((s) => `${s}:visible`).join(', ');
+export const TEAMS_CHAT_BOX = [
+  '[data-tid="ckeditor"][contenteditable="true"]', 'div[role="textbox"][contenteditable="true"][aria-label*="message" i]',
+].join(', ');
+export const TEAMS_CHAT_SEND = 'button[data-tid="newMessageCommands-send"], button[aria-label="Send" i]';
+
+export type TeamsChatResult = 'posted' | 'unavailable';
+
+/** Posts one chat message as the bot, a few tries, as Teams allows it. Never throws and never leaves the call: a
+ *  tenant policy that turns chat off for anonymous guests leaves no compose box, and the recording goes on without
+ *  the notice (the bot's name is the notice then). The chat panel ends as it was found: the
+ *  video records the bot's screen, and a panel left open would shrink the grid for the whole call. A panel already
+ *  open (the chat reader may have opened it) is left open. */
+export async function postTeamsChat(page: Page, text: string, tries = 3): Promise<TeamsChatResult> {
+  await page.waitForTimeout(3_000).catch(() => {}); // let the meeting view settle after admission
+  const button = () => page.locator(TEAMS_CHAT_BUTTON).first();
+  const box = () => page.locator(TEAMS_CHAT_BOX).first();
+  const send = () => page.locator(TEAMS_CHAT_SEND).first();
+  const panelOpen = async () => {
+    for (const attr of ['aria-pressed', 'aria-expanded']) {
+      if ((await button().getAttribute(attr, { timeout: 5_000 }).catch(() => null)) === 'true') return true;
+    }
+    return await box().isVisible().catch(() => false);
+  };
+  const wasOpen = await panelOpen();
+  let posted = false;
+  for (let i = 1; i <= tries && !posted; i++) {
+    try {
+      await page.mouse.move(400 + i, 300);
+      if (!(await panelOpen())) await button().click({ timeout: 10_000 });
+      await box().fill(text, { timeout: 10_000 }); // chat off for guests: no box, this times out
+      if (await send().isVisible().catch(() => false)) await send().click({ timeout: 5_000 });
+      else await box().press('Enter');
+      // sent: the box empties; still full means it wasn't sent. A string, since it runs in the page and the bot
+      // is compiled without DOM types
+      await page.waitForFunction(`(() => { const e = document.querySelector(${JSON.stringify(TEAMS_CHAT_BOX)}); `
+        + `return !e || !((e.innerText || e.textContent || '').trim()); })()`, undefined, { timeout: 5_000 });
+      posted = true;
+      console.log('[bot] consent notice posted in the Teams meeting chat');
+    } catch (e) {
+      console.error(`[bot] consent notice: Teams try ${i}/${tries} failed: ${String(e)}`);
+      if (i < tries) await page.waitForTimeout(5_000).catch(() => {});
+    }
+  }
+  if (!posted) console.log('[bot] consent notice: chat unavailable on Teams; recording continues, the bot name is the notice');
+  if (!wasOpen && await panelOpen()) {
+    await button().click({ timeout: 5_000 })
+      .catch((e) => console.error(`[bot] consent notice: couldn't close the Teams chat panel: ${String(e)}`));
+  }
+  await page.mouse.move(960, 540).catch(() => {}); // off the toolbar, so it and its tooltip hide again
+  return posted ? 'posted' : 'unavailable';
+}
