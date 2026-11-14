@@ -223,63 +223,31 @@ export async function setTeamsPrejoinCamera(page: Page, keepOn: boolean): Promis
   }
 }
 
-export async function joinMicrosoftTeams(
-  page: Page,
-  meetingUrl: string,
-  botName: string,
-  botConfig: BotConfig
-): Promise<void> {
-  // Step 1: Navigate to Teams meeting.
-  // Logged REDACTED (origin + path): a Teams short link carries the meeting passcode in its
-  // `?p=` query, and bot logs are read by humans and shipped off-box. Same rule the redirect
-  // errors already follow — the query is dropped whole rather than filtered key by key.
-  log(`Step 1: Navigating to Teams meeting: ${redactUrl(meetingUrl)}`);
-  await page.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForTimeout(500);
-
-  // Fix 2: Propagate JOINING callback failure — bot must NOT proceed if server rejected
-  await callJoiningCallback(botConfig);
-  log("Joining callback sent successfully");
-
-  // Step 1b: the navigation landed somewhere. If that somewhere is the Microsoft sign-in host,
-  // stop here — every step below hunts for pre-join controls that a sign-in page does not have,
-  // and each one of them "succeeds" quietly by continuing.
-  if (isMicrosoftLoginUrl(page.url())) throw authRedirectError(page.url());
-  const requestedHost = meetingOriginHost(meetingUrl);
-
-  log("Step 2: Looking for 'Continue on this browser' button...");
-  try {
-    const continueButton = page.locator(teamsContinueButtonSelectors[0]).first();
-    await continueButton.waitFor({ timeout: 10000 });
-    await continueButton.click();
-    log("✅ Clicked 'Continue on this browser' button");
-    // Brief wait before pre-join readiness loop takes over
-    await page.waitForTimeout(500);
-  } catch (error) {
-    log("ℹ️ Continue button not found, continuing...");
-  }
-
-  log("Step 2.5: Waiting for Teams pre-join controls...");
-  await waitForTeamsPreJoinReadiness(page, 45000, requestedHost);
-
-  // NOTE: Steps 3-5 configure the pre-join screen BEFORE clicking "Join now".
-  // The pre-join screen shows camera toggle, name input, and audio settings.
-  // We must configure all of these before clicking "Join now" in Step 6.
-
-  log("Step 3: Camera handling...");
-  await setTeamsPrejoinCamera(page, teamsPrejoinKeepsCamera());
-
-  log("Step 4: Trying to set display name...");
+/**
+ * Step 4 of the join: the display name box filled with the bot's name. Its own function so the pre-join page a Teams
+ * Rejoin lands on (removal.ts) can have it too: with onlyIfEmpty a name already in the box is left alone, and a box that is
+ * not there is no error. An empty box leaves Join now disabled. It never throws.
+ */
+export async function setTeamsPrejoinName(page: Page, botName: string, onlyIfEmpty = false, waitMs = 5000): Promise<void> {
   try {
     const nameInput = page.locator(teamsNameInputSelectors.join(', ')).first();
-    await nameInput.waitFor({ timeout: 5000 });
+    await nameInput.waitFor({ timeout: waitMs });
+    if (onlyIfEmpty && (await nameInput.inputValue()).trim()) {
+      log("ℹ️ Display name box already filled, leaving it");
+      return;
+    }
     await nameInput.fill(botName);
     log(`✅ Display name set to "${botName}"`);
   } catch (error) {
     log("ℹ️ Display name input not found, continuing...");
   }
+}
 
-  log("Step 5: Ensuring Computer audio is selected...");
+/**
+ * Step 5 of the join: Computer audio selected, the speaker on, the page's audio elements unmuted. Its own function so the
+ * pre-join page a Teams Rejoin lands on (removal.ts) is set up the same way before Join now is pressed. It never throws.
+ */
+export async function setTeamsPrejoinAudio(page: Page): Promise<void> {
   try {
     const computerAudioRadio = page.locator(teamsComputerAudioRadioSelectors.join(', ')).first();
     const dontUseAudioRadio = page.locator(teamsDontUseAudioRadioSelectors.join(', ')).first();
@@ -335,6 +303,59 @@ export async function joinMicrosoftTeams(
   } catch (error: any) {
     log(`ℹ️ Could not enforce Computer audio: ${error.message}. Continuing...`);
   }
+}
+
+export async function joinMicrosoftTeams(
+  page: Page,
+  meetingUrl: string,
+  botName: string,
+  botConfig: BotConfig
+): Promise<void> {
+  // Step 1: Navigate to Teams meeting.
+  // Logged REDACTED (origin + path): a Teams short link carries the meeting passcode in its
+  // `?p=` query, and bot logs are read by humans and shipped off-box. Same rule the redirect
+  // errors already follow — the query is dropped whole rather than filtered key by key.
+  log(`Step 1: Navigating to Teams meeting: ${redactUrl(meetingUrl)}`);
+  await page.goto(meetingUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(500);
+
+  // Fix 2: Propagate JOINING callback failure — bot must NOT proceed if server rejected
+  await callJoiningCallback(botConfig);
+  log("Joining callback sent successfully");
+
+  // Step 1b: the navigation landed somewhere. If that somewhere is the Microsoft sign-in host,
+  // stop here — every step below hunts for pre-join controls that a sign-in page does not have,
+  // and each one of them "succeeds" quietly by continuing.
+  if (isMicrosoftLoginUrl(page.url())) throw authRedirectError(page.url());
+  const requestedHost = meetingOriginHost(meetingUrl);
+
+  log("Step 2: Looking for 'Continue on this browser' button...");
+  try {
+    const continueButton = page.locator(teamsContinueButtonSelectors[0]).first();
+    await continueButton.waitFor({ timeout: 10000 });
+    await continueButton.click();
+    log("✅ Clicked 'Continue on this browser' button");
+    // Brief wait before pre-join readiness loop takes over
+    await page.waitForTimeout(500);
+  } catch (error) {
+    log("ℹ️ Continue button not found, continuing...");
+  }
+
+  log("Step 2.5: Waiting for Teams pre-join controls...");
+  await waitForTeamsPreJoinReadiness(page, 45000, requestedHost);
+
+  // NOTE: Steps 3-5 configure the pre-join screen BEFORE clicking "Join now".
+  // The pre-join screen shows camera toggle, name input, and audio settings.
+  // We must configure all of these before clicking "Join now" in Step 6.
+
+  log("Step 3: Camera handling...");
+  await setTeamsPrejoinCamera(page, teamsPrejoinKeepsCamera());
+
+  log("Step 4: Trying to set display name...");
+  await setTeamsPrejoinName(page, botName);
+
+  log("Step 5: Ensuring Computer audio is selected...");
+  await setTeamsPrejoinAudio(page);
 
   log("Step 6: Clicking 'Join now' to enter the meeting...");
   try {

@@ -163,7 +163,7 @@ export function createBrowserJoinDriver(
     },
     lastSignals: () => lastSignals,
     onRemoval(cb) {
-      if (platform === 'teams') return startTeamsRemovalMonitor(page, cb);
+      if (platform === 'teams') return startTeamsRemovalMonitor(page, cb, undefined, undefined, inv.botName);
       if (platform === 'zoom')  return startZoomRemovalMonitor(page, cb);
       if (platform === 'jitsi') return startJitsiRemovalMonitor(page, cb);
       return startGoogleRemovalMonitor(page, cb);

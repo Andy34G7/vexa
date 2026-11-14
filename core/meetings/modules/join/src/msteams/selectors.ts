@@ -173,6 +173,20 @@ export const teamsInCallToolbarIndicators: string[] = [
   'button[data-tid="hangup-main-btn"]'
 ];
 
+// neu-meet patch: the screen Teams shows once it has lost the media connection and its own reconnect gave up
+// (captured live, 2026-11-14: "Oh dear! Your call has dropped. Please try again." with a "Rejoin call" and a
+// "Dismiss" button, no toolbar, no participant tiles). Handled in removal.ts by a grace period, one Rejoin click
+// and then the leave; never by teamsRemovalIndicators, which end the call at once.
+export const teamsCallDroppedIndicators: string[] = [
+  'text=Your call has dropped',
+  'button:has-text("Rejoin call")'
+];
+
+export const teamsRejoinButtonSelectors: string[] = [
+  'button:has-text("Rejoin call")',
+  'button:has-text("Rejoin")'
+];
+
 // Teams UI interaction selectors
 export const teamsContinueButtonSelectors: string[] = [
   'button:has-text("Continue")'
