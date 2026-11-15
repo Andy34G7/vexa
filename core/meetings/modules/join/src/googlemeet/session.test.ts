@@ -3,9 +3,11 @@
  * (#757).
  *
  * joinGoogleMeeting's authenticated branch must:
- *   1. throw the typed AuthSessionError (outcome "auth_session_missing") when
- *      the lobby is a signed-out GUEST lobby (name input rendered) — never
- *      silently downgrade to an anonymous join;
+ *   1. neu-meet patch: join as a GUEST (name typed, "Ask to join") when the
+ *      lobby is a signed-out guest lobby (name input rendered), without
+ *      clicking the signed-in CTA. Upstream throws the typed AuthSessionError
+ *      here, which leaves every call of a deployment without a bot once its
+ *      one stored session lapses;
  *   2. proceed (click the CTA / knock) when the account is signed in but not
  *      pre-admitted (no name input);
  *   3. do both on a NON-ENGLISH lobby, where every English-literal selector
@@ -20,7 +22,7 @@
  * Run: npx tsx src/googlemeet/session.test.ts
  */
 
-import { joinGoogleMeeting, isGoogleSignedOutLobby, AuthSessionError } from './join';
+import { joinGoogleMeeting, isGoogleSignedOutLobby, guestFallback } from './join';
 import { googleAuthJoinCtaSelectors, googleSignedOutLobbyProbeSelectors, googleCantJoinSelectors, googleNameInputSelectors, googleJoinButtonSelectors } from './selectors';
 import { AdmissionError } from '../shared/admission';
 
@@ -49,6 +51,10 @@ function mockPage(visible: string[], url = 'https://meet.google.com/abc-defg-hij
     clicks,
     fills,
     goto: async () => {},
+    reload: async () => { page.reloads++; },
+    reloads: 0,
+    cookiesCleared: 0,
+    context: () => ({ clearCookies: async () => { page.cookiesCleared++; } }),
     bringToFront: async () => {},
     screenshot: async () => {},
     waitForTimeout: async () => {},
@@ -99,24 +105,54 @@ function check(name: string, ok: boolean, detail = '') {
 (async () => {
   console.log('\n=== #756 — auth guard pinned in joinGoogleMeeting itself ===');
 
-  // 1. Signed-out ENGLISH guest lobby → typed refusal, no click.
+  // 1. Signed-out ENGLISH guest lobby → neu-meet patch: joins as a guest.
   {
     const page = mockPage([...CTA_ENGLISH, ...PROBE_ENGLISH]);
     const err = await join(page).then(() => null, (e: unknown) => e);
-    check(
-      'signed-out English lobby → AuthSessionError("auth_session_missing")',
-      err instanceof AuthSessionError && err.outcome === 'auth_session_missing',
-      `got ${err ? (err as Error).name + ': ' + (err as Error).message : 'RESOLVED (silent anonymous downgrade)'}`,
-    );
-    check('…and the join CTA was NOT clicked', page.clicks.length === 0, `clicks: ${page.clicks}`);
+    check('signed-out English lobby → joins as a guest (no error)', err === null, String(err));
+    check('…its name typed', page.fills.length === 1 && page.fills[0] === 'Vexa Bot', `fills: ${page.fills}`);
+    check('…and asked to join once, by the guest button', page.clicks.length === 1
+      && googleJoinButtonSelectors.includes(page.clicks[0]), `clicks: ${page.clicks}`);
+    check('…and it is on record, so this copy of the session is not saved back', guestFallback.joined === true);
+    guestFallback.joined = false;
   }
 
-  // 2. Signed in but not pre-admitted (no name input) → knock proceeds.
+  // 2. Signed in but not pre-admitted (no name input) → knock proceeds. (neu-meet patch: without "Switch here",
+  //    which a lobby only shows when the account is already in the call; that has its own rows below.)
   {
-    const page = mockPage([...CTA_ENGLISH]);
+    const page = mockPage(CTA_ENGLISH.filter((s) => !s.includes('Switch here')));
     const err = await join(page).then(() => null, (e: unknown) => e);
     check('signed-in, not pre-admitted → join proceeds (no error)', err === null, String(err));
+    check('…as itself, not as a guest', guestFallback.joined === false);
     check('…and the CTA was clicked exactly once', page.clicks.length === 1, `clicks: ${page.clicks}`);
+  }
+
+  // neu-meet patch: the account is already in this call (another bot of the deployment). "Switch here" would take
+  // the call over and drop that bot: this one drops its own copy of the session and joins as a guest.
+  {
+    const SWITCH = googleAuthJoinCtaSelectors.find((s) => s.includes('Switch here'))!;
+    // a name input the signed-out probe doesn't look for, so the row reaches the "Switch here" branch
+    const page = mockPage([SWITCH, googleNameInputSelectors[1], googleJoinButtonSelectors[0]]);
+    const err = await join(page).then(() => null, (e: unknown) => e);
+    check('account already in the call → joins as a guest (no error)', err === null, String(err));
+    check('…"Switch here" NOT clicked', !page.clicks.includes(SWITCH), `clicks: ${page.clicks}`);
+    check('…its copy of the session dropped, lobby reloaded', page.cookiesCleared === 1 && page.reloads === 1);
+    check('…name typed, asked to join by the guest button', page.fills[0] === 'Vexa Bot' && page.clicks.length === 1
+      && page.clicks[0] === googleJoinButtonSelectors[0], `fills: ${page.fills} clicks: ${page.clicks}`);
+    check('…and on record, so the session is not saved back', guestFallback.joined === true);
+    guestFallback.joined = false;
+  }
+  // …also when the CTA resolved through another selector while "Switch here" is on the page
+  {
+    const SWITCH = googleAuthJoinCtaSelectors.find((s) => s.includes('Switch here'))!;
+    const page = mockPage([...CTA_STRUCTURAL, googleNameInputSelectors[1], googleJoinButtonSelectors[0]]);
+    const locator = page.locator;
+    page.locator = (sel: string) => (sel === SWITCH ? { first: () => ({ isVisible: async () => true }) } : locator(sel));
+    const err = await join(page).then(() => null, (e: unknown) => e);
+    check('"Switch here" on the page, CTA found by the structural selector → still a guest', err === null
+      && page.cookiesCleared === 1 && guestFallback.joined === true && !page.clicks.includes(CTA_STRUCTURAL[0]),
+      `err ${err} clicks: ${page.clicks}`);
+    guestFallback.joined = false;
   }
 
   console.log('\n=== #757 — detection is structural: non-English lobby fixtures ===');
@@ -132,16 +168,12 @@ function check(name: string, ok: boolean, detail = '') {
   check('the probe array leads with structural selectors', PROBE_STRUCTURAL.length > 0 && !isEnglishLiteral(googleSignedOutLobbyProbeSelectors[0]));
 
   // 3. Signed-out NON-ENGLISH lobby: every English-literal selector misses;
-  //    only structural selectors resolve. The guard must still fail CLOSED.
+  //    only structural selectors resolve. It is still seen as signed out, and (neu-meet patch) joins as a guest.
   {
     const page = mockPage([...CTA_STRUCTURAL, ...PROBE_STRUCTURAL]);
     const err = await join(page).then(() => null, (e: unknown) => e);
-    check(
-      'signed-out non-English lobby → still AuthSessionError (no fail-open)',
-      err instanceof AuthSessionError && err.outcome === 'auth_session_missing',
-      `got ${err ? (err as Error).name + ': ' + (err as Error).message : 'RESOLVED (fail-open: silent anonymous downgrade)'}`,
-    );
-    check('…and the join CTA was NOT clicked', page.clicks.length === 0, `clicks: ${page.clicks}`);
+    check('signed-out non-English lobby → joins as a guest (no error)', err === null, String(err));
+    check('…its name typed, asked to join once', page.fills[0] === 'Vexa Bot' && page.clicks.length === 1, `fills: ${page.fills} clicks: ${page.clicks}`);
   }
 
   // 4. Signed-in non-English lobby, not pre-admitted → knock proceeds.

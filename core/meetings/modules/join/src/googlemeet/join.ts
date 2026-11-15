@@ -27,6 +27,11 @@ export class AuthSessionError extends AdmissionError {
   }
 }
 
+/** neu-meet patch: set when an authenticated bot joined as a guest after all (below): its session was signed out, or
+ *  the account was already in the call and it dropped its own copy of the session. Whoever saves the session
+ *  afterwards must not: this copy is not a signed-in one. One bot per process. */
+export const guestFallback = { joined: false };
+
 /**
  * Signed-out guard probe (authenticated mode): a guest lobby renders a name
  * input; a signed-in lobby never does, in any locale. Structural
@@ -399,7 +404,12 @@ export async function joinGoogleMeeting(
     await page.fill(selector, text);
   };
 
-  if (botConfig.authenticated) {
+  // neu-meet patch: signed in when the stored session still is, otherwise as a guest. Upstream fails the bot
+  // (AuthSessionError, permanent) on a signed-out profile, so one lapsed or revoked session, which every bot of the
+  // deployment shares, means no bot in any call until someone runs `make login` again. A guest that has to knock
+  // still records the call. Also as a guest: a second bot in a call the account is already in (below).
+  let asGuest = !botConfig.authenticated;
+  if (!asGuest) {
     // Authenticated flow: browser is logged into Google, skip name input
     log("Authenticated mode: skipping name input (using Google account identity)");
 
@@ -444,24 +454,39 @@ export async function joinGoogleMeeting(
     );
 
     // Signed-out guard: a guest lobby (name input rendered) means the persisted
-    // browser profile is signed out — fail closed with a typed error instead of
-    // silently joining as an anonymous guest. The probe is structural, so the
+    // browser profile is signed out. The probe is structural, so the
     // guard holds on non-English lobbies too. A signed-in account that is
     // merely not pre-admitted shows no name input and proceeds to knock.
+    // neu-meet patch: the guest flow below takes over, loudly, where upstream throws. It finds the mic and camera
+    // already set (its selectors only match a device that is still on), and the CTA above is not clicked.
     if (await isGoogleSignedOutLobby(page)) {
       await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-auth-signed-out.png', fullPage: true });
       log("📸 Screenshot: authenticated mode but browser profile is signed out (guest lobby).");
-      throw new AuthSessionError(
-        "Browser profile signed out — cannot authenticate with Google. Re-authenticate the profile and retry."
-      );
+      log("⚠️ SIGNED OUT: the stored Google session no longer signs in. Joining as a guest. Run `make login` again to restore signed-in joins.");
+      asGuest = true;
+      guestFallback.joined = true;
+    } else if (/Switch here/.test(ctaSelector)
+        || await page.locator('button:has-text("Switch here")').first().isVisible().catch(() => false)) {
+      // (the second test: the CTA above can also have resolved through another selector, the structural one last)
+      // neu-meet patch: the account is already in this call, on another bot of the deployment (sent for another owner
+      // at the same moment; meeting-api sends a later one as a guest to begin with). "Switch here" would move the call
+      // to this browser and drop that bot. This bot's own copy of the session goes instead (the profile dir is its
+      // alone), the lobby comes back as a guest's, and the guest flow below joins.
+      await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-auth-switch-here.png', fullPage: true });
+      log("⚠️ ACCOUNT ALREADY IN THIS CALL (Meet offers \"Switch here\"): not switching, joining as a guest.");
+      await page.context().clearCookies();
+      await page.reload({ waitUntil: "domcontentloaded" });
+      asGuest = true;
+      guestFallback.joined = true;
+    } else {
+      await clickHandle(ctaHandle, "authenticated_join");
+      log(`Bot clicked the authenticated join CTA (via ${ctaSelector}).`);
+
+      await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-0-after-join-now.png', fullPage: true });
+      log("📸 Screenshot taken: After join click (authenticated)");
     }
-
-    await clickHandle(ctaHandle, "authenticated_join");
-    log(`Bot clicked the authenticated join CTA (via ${ctaSelector}).`);
-
-    await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-0-after-join-now.png', fullPage: true });
-    log("📸 Screenshot taken: After join click (authenticated)");
-  } else {
+  }
+  if (asGuest) {
     // Anonymous flow: enter bot name and ask to join
     log("Attempting to find name input field...");
 

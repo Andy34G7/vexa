@@ -35,7 +35,8 @@ import {
   type Page,
   type BrowserContext,
 } from '@vexa/remote-browser';
-import { getJoinBrowserArgs } from '@vexa/join';
+import { getJoinBrowserArgs, guestFallback } from '@vexa/join';
+import { openProfile } from './neu-launch.js';
 import type { RecordingMasterFormat } from '@vexa/recording';
 import { isVideoRecording, isMixedLanePlatform, isPerTrackLanePlatform, type Invocation } from './config.js';
 import { logoBrowserArgs } from './neu-consent.js';
@@ -604,7 +605,12 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
     ...(isVideoRecording(inv) ? ['--start-maximized', '--window-size=1920,1080', '--window-position=0,0'] : []),
     // neu-meet patch: the camera shows the logo frame (see neu-consent.ts)
     ...logoBrowserArgs(inv)];
-  const { context, page } = await launchPersistentBrowser({ dataDir, args });
+  // neu-meet patch: a stored profile this Chromium can't open (one saved by a newer Chrome crashes it at launch) opens
+  // an empty one instead; the join then finds itself signed out and joins as a guest (see neu-launch.ts)
+  const opened = await openProfile((dir) => launchPersistentBrowser({ dataDir: dir, args }),
+    { dataDir, authenticated: !!(inv.authenticated && inv.userdataS3Path) }, makeEphemeralProfileDir);
+  if (!opened.restored) guestFallback.joined = true;  // nothing was restored: never write this profile back over it
+  const { context, page } = opened.session;
 
   // Voice-agent gate the page reads to decide whether to keep the mic hot (production parity).
   await context.addInitScript(`window.__vexa_voice_agent_enabled = ${!!inv.voiceAgentEnabled};`);
@@ -674,7 +680,12 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
       // spawn restores the freshest state instead of a decaying snapshot. Clean teardown only:
       // a SIGKILL never reaches close(), so a hard-killed meeting keeps the last durable copy.
       // Failures are attributed warnings, bounded per upload — teardown never hangs on S3.
-      if (inv.authenticated && inv.userdataS3Path) {
+      // neu-meet patch: not from a bot that joined as a guest after all (signed out, or the account already in the
+      // call). Its copy would replace the durable one for every later bot, and the fault may be this copy's alone
+      // (a restore that came down incomplete), with the durable one still good.
+      if (inv.authenticated && inv.userdataS3Path && guestFallback.joined) {
+        console.log('[bot] session not written back: this bot joined as a guest');
+      } else if (inv.authenticated && inv.userdataS3Path) {
         try {
           syncBrowserDataToS3(s3Config, dataDir);
         } catch (e) {

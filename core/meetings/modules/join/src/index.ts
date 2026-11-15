@@ -159,7 +159,7 @@ export { GoogleJoinRefusedError, GOOGLE_JOIN_REFUSED, GOOGLE_JOIN_MAX_KNOCKS } f
 // typed `denial` whose message starts with TEAMS_JOIN_REFUSED (msteams/refusal.ts). A host's denial is not this.
 export { TeamsJoinRefusedError, TEAMS_JOIN_REFUSED, TEAMS_JOIN_MAX_KNOCKS } from "./msteams/refusal";
 export type { AdmissionOutcome } from "./shared/admission";
-export { AuthSessionError } from "./googlemeet/join";
+export { AuthSessionError, guestFallback } from "./googlemeet/join";
 export { joinMicrosoftTeams, waitForTeamsMeetingAdmission, checkForTeamsAdmissionSilent, prepareForTeamsRecording, leaveMicrosoftTeams, startTeamsRemovalMonitor };
 // The Teams anonymous-join origin guard. A meetup-join redirected to the Microsoft sign-in host
 // terminates the join THERE with `TeamsJoinRedirectError` — deliberately not an AdmissionError, so
