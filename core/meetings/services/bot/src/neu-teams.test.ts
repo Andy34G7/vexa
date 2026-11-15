@@ -142,14 +142,21 @@ void (async () => {
   // ── 6.5c: the consent notice, best effort ──────────────────────────────────────────────────────────
   /** A Teams call: a chat button that toggles the panel, a compose box (absent for a guest chat is off for) and a
    *  send button. sendFails: Send does nothing, so the box stays full. */
-  const fakeTeams = ({ chat = 'on' as 'on' | 'blocked', sendFails = false, sendButton = true } = {}) => {
-    const st = { open: false, value: '', sent: [] as string[], opens: 0, closes: 0, sendTries: 0 };
+  const fakeTeams = ({ chat = 'on' as 'on' | 'blocked', sendFails = false, sendButton = true, csp = false, unreadable = 0, ignoredSends = 0, panelClosesAfterFirstSend = false } = {}) => {
+    const st = { open: false, value: '', sent: [] as string[], opens: 0, closes: 0, sendTries: 0, reads: 0 };
     const fail = (what: string) => Promise.reject(new Error(`timeout: ${what}`));
-    const doSend = () => { st.sendTries++; if (!sendFails) { st.sent.push(st.value); st.value = ''; } };
+    // ignoredSends: the first N sends do nothing (Teams ignores the Send); unreadable: the first N reads of the page throw
+    const doSend = () => {
+      st.sendTries++;
+      if (!sendFails && st.sendTries > ignoredSends) { st.sent.push(st.value); st.value = ''; }
+      if (panelClosesAfterFirstSend && st.sendTries === 1) st.open = false;  // a re-render took the chat panel with it
+    };
     const page = {
       waitForTimeout: async () => {},
       mouse: { move: async () => {} },
-      waitForFunction: async () => (st.value ? fail('box still full') : undefined),
+      // what Teams' content security policy does to a page.evaluate on Playwright's waitForFunction: it throws
+      waitForFunction: async () => { throw new Error("EvalError: Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source"); },
+      evaluate: async () => { if (csp || st.reads++ < unreadable) throw new Error('Execution context was destroyed'); return st.open && chat === 'on' ? (st.value ? 'full' : 'empty') : 'absent'; },
       locator: (sel: string) => ({
         first: () => sel === TEAMS_CHAT_BUTTON ? {
           getAttribute: async (a: string) => (a === 'aria-pressed' ? String(st.open) : null),
@@ -187,6 +194,24 @@ void (async () => {
   check('... and says so once, naming what stands in for the notice',
     r.lines.filter((l) => l.includes('chat unavailable on Teams; recording continues, the bot name is the notice')).length === 1,
     JSON.stringify(r.lines));
+  t = fakeTeams({ unreadable: 1 });
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('test_unreadable_page_after_the_send_is_looked_at_again: the send went out, the second look confirms it, and it is not sent twice',
+    r.out === 'posted' && t.st.sent.length === 1 && t.st.sendTries === 1, JSON.stringify({ out: r.out, ...t.st }));
+  check('... and says it could not confirm the first time, once',
+    r.lines.filter((l) => l.includes('could not confirm the Teams send')).length === 1, JSON.stringify(r.lines));
+  t = fakeTeams({ unreadable: 1, ignoredSends: 1 });
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('test_ignored_send_then_unreadable_page_is_not_a_missing_notice: Teams ignored the Send and the page was unreadable, the second look sees the text still there and the next try posts it',
+    r.out === 'posted' && t.st.sent.length === 1 && t.st.sendTries === 2, JSON.stringify({ out: r.out, ...t.st }));
+  t = fakeTeams({ unreadable: 1, ignoredSends: 1, panelClosesAfterFirstSend: true });
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('test_recovered_page_without_the_compose_box_is_not_a_confirmed_send: Teams ignored the Send, the page was unreadable, then came back with the chat panel closed: no box is no proof, the next try sends it',
+    r.out === 'posted' && t.st.sent.length === 1 && t.st.sendTries === 2, JSON.stringify({ out: r.out, ...t.st }));
+  t = fakeTeams({ csp: true });
+  r = await quiet(() => postTeamsChat(t.page, 'hi'));
+  check('a page that never can be read: not confirmed, so it is sent again on each try (a duplicate is the lesser harm), then unavailable, never a throw',
+    r.out === 'unavailable' && t.st.sendTries === 3 && t.st.sent.length === 3, JSON.stringify({ out: r.out, ...t.st }));
   t = fakeTeams({ sendFails: true });
   r = await quiet(() => postTeamsChat(t.page, 'hi'));
   check('test_send_failure_retries_three_times_then_unavailable', r.out === 'unavailable' && t.st.sendTries === 3 && !t.st.open,
@@ -206,7 +231,7 @@ void (async () => {
     && consentMessage(inv('jitsi'), { VEXA_CONSENT_MESSAGE: 'x' }) === '');
   // a page that throws on everything: never rejects
   const broken = { waitForTimeout: async () => { throw new Error('x'); }, mouse: { move: async () => { throw new Error('x'); } },
-    waitForFunction: async () => { throw new Error('x'); },
+    waitForFunction: async () => { throw new Error('x'); }, evaluate: async () => { throw new Error('x'); },
     locator: () => ({ first: () => ({ getAttribute: async () => { throw new Error('x'); }, isVisible: async () => { throw new Error('x'); },
       click: async () => { throw new Error('x'); }, fill: async () => { throw new Error('x'); }, press: async () => { throw new Error('x'); } }) }) } as unknown as Page;
   r = await quiet(() => postTeamsChat(broken, 'hi'));

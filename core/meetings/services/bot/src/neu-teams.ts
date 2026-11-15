@@ -108,6 +108,9 @@ export type TeamsChatResult = 'posted' | 'unavailable';
  *  the notice (the bot's name is the notice then). The chat panel ends as it was found: the
  *  video records the bot's screen, and a panel left open would shrink the grid for the whole call. A panel already
  *  open (the chat reader may have opened it) is left open. */
+/** The page could not be read to confirm the send (as opposed to being read and still holding the text). */
+class SendUnconfirmed extends Error {}
+
 export async function postTeamsChat(page: Page, text: string, tries = 3): Promise<TeamsChatResult> {
   await page.waitForTimeout(3_000).catch(() => {}); // let the meeting view settle after admission
   const button = () => page.locator(TEAMS_CHAT_BUTTON).first();
@@ -119,6 +122,24 @@ export async function postTeamsChat(page: Page, text: string, tries = 3): Promis
     }
     return await box().isVisible().catch(() => false);
   };
+  // A string, since it runs in the page and the bot is compiled without DOM types. page.evaluate, not
+  // page.waitForFunction: Playwright runs the latter through eval, which Teams' content security policy refuses
+  // ('unsafe-eval'), after the message had already been sent, so every try posted the notice again.
+  const boxState = `(() => { const e = document.querySelector(${JSON.stringify(TEAMS_CHAT_BOX)}); `
+    + `if (!e) return 'absent'; return (e.innerText || e.textContent || '').trim() ? 'full' : 'empty'; })()`;
+  // strict: the box must be there AND empty. An absent box counts as sent only right after the send (the panel may have
+  // closed on its own); on the second look after an unreadable page it proves nothing, since a recovered page can have its
+  // chat panel closed with the text never sent, so it is unconfirmed and the next try sends again.
+  const boxEmptied = async (strict = false) => {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      let state: string;
+      try { state = String(await page.evaluate(boxState)); } catch (e) { throw new SendUnconfirmed(String(e)); }
+      if (state === 'empty' || (state === 'absent' && !strict)) return;
+      if (Date.now() >= deadline) throw new Error(state === 'absent' ? 'no compose box to confirm the send in' : 'box still full');
+      await page.waitForTimeout(250);
+    }
+  };
   const wasOpen = await panelOpen();
   let posted = false;
   for (let i = 1; i <= tries && !posted; i++) {
@@ -128,10 +149,19 @@ export async function postTeamsChat(page: Page, text: string, tries = 3): Promis
       await box().fill(text, { timeout: 10_000 }); // chat off for guests: no box, this times out
       if (await send().isVisible().catch(() => false)) await send().click({ timeout: 5_000 });
       else await box().press('Enter');
-      // sent: the box empties; still full means it wasn't sent. A string, since it runs in the page and the bot
-      // is compiled without DOM types
-      await page.waitForFunction(`(() => { const e = document.querySelector(${JSON.stringify(TEAMS_CHAT_BOX)}); `
-        + `return !e || !((e.innerText || e.textContent || '').trim()); })()`, undefined, { timeout: 5_000 });
+      // sent: the box empties; still full means it wasn't sent
+      try {
+        await boxEmptied();
+      } catch (e) {
+        if (!(e instanceof SendUnconfirmed)) throw e;
+        // The page could not be read (a re-render destroyed its context), so it is not known whether the send went out.
+        // Look once more a few seconds later: the box there and empty is the notice confirmed, and it is never sent again;
+        // the box still full, no box at all, or a second unreadable page, is a failed try and the next one sends it. A
+        // duplicate notice is the lesser harm: a call recorded with no notice is the one that cannot be undone.
+        console.error(`[bot] consent notice: could not confirm the Teams send on try ${i}/${tries} (${String(e)}); looking once more`);
+        await page.waitForTimeout(3_000).catch(() => {});
+        await boxEmptied(true);
+      }
       posted = true;
       console.log('[bot] consent notice posted in the Teams meeting chat');
     } catch (e) {
