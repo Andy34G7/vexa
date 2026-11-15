@@ -137,6 +137,28 @@ class SqlAlchemyMeetingRepo:
             m = (await db.execute(stmt)).scalars().first()
             return _row_to_dict(m) if m else None
 
+    async def find_active_by_userdata_in_meeting(self, userdata_s3_path, platform, native_meeting_id) -> Optional[dict]:
+        from sqlalchemy import select
+
+        from ..sessions.models import Meeting
+
+        async with self._session_factory() as db:
+            stmt = (
+                select(Meeting)
+                .where(
+                    # needs_help too: a bot waiting at a prompt in the call's lobby is on its way in
+                    Meeting.status.in_(
+                        ["requested", "joining", "awaiting_admission", "needs_help", "active", "stopping"]
+                    ),
+                    Meeting.data["auth_userdata_path"].astext == userdata_s3_path,
+                    Meeting.platform == platform,
+                    Meeting.platform_specific_id == native_meeting_id,
+                )
+                .order_by(Meeting.created_at.desc())
+            )
+            m = (await db.execute(stmt)).scalars().first()
+            return _row_to_dict(m) if m else None
+
     async def find_latest(self, user_id, platform, native_meeting_id) -> Optional[dict]:
         from sqlalchemy import select
 

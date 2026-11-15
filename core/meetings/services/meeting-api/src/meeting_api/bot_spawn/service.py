@@ -40,7 +40,6 @@ from ..service_authority import (
 from .env_flags import env_flag
 from .invocation import build_invocation, build_workload_spec, mint_meeting_token
 from .ports import (
-    AuthSessionBusy,
     AuthSessionNotConfigured,
     DuplicateMeeting,
     MaxBotsExceeded,
@@ -597,21 +596,35 @@ async def request_bot(
     #     real adapter serializes per-user with a pg advisory lock + a unique partial index backstop;
     #     the fake has no await between the check and the insert). The continue_meeting (reused-
     #     terminal-row) path reopens an existing row and is unchanged.
-    # 2d. Per-identity serialization (#725 C2): one stored session = one live bot. Refuse a
-    #     second concurrent authenticated spawn against the same userdata path with a typed 409
-    #     naming the conflicting meeting. Control-plane pre-check against the tracked active set
-    #     (the issue's default); it runs just before the row insert, so the remaining window is a
-    #     single request interleaving — the storage-side lock fork stays available if a multi-
-    #     replica deployment ever witnesses it.
+    # 2d. neu-meet patch: one stored session, as many live bots as there are calls. Upstream refuses
+    #     a second concurrent authenticated spawn against the same userdata path (#725 C2, HTTP 409
+    #     AuthSessionBusy): one identity from N containers is an account-risk signal and a write-back
+    #     race. For a notetaker, calls overlap all day, and a refused spawn is a call with no bot at
+    #     all. So the spawn goes ahead and is only logged; a bot that finds the session signed out
+    #     joins as a guest (the bot's own patch) instead of failing.
+    #     One call is the exception: the same account can't be in it twice. Meet offers the second
+    #     one "Switch here", which moves the call to the new browser and drops the first bot. So a
+    #     bot for a call that a signed-in bot is already in or on its way to (another user's bot
+    #     for the same meeting, a second send) goes as a guest: no auth block at all on this spawn.
+    if authenticated and auth_userdata_path:
+        twin = await repo.find_active_by_userdata_in_meeting(
+            auth_userdata_path, platform, native_meeting_id
+        )
+        if twin is not None and (reused_row is None or twin["id"] != reused_row["id"]):
+            log_event(
+                "bot_spawn_auth_session_in_this_call", audience="user", level="info",
+                span="bots.create", user_id=user_id,
+                fields={"signed_in_meeting_id": twin["id"]},
+            )
+            authenticated, auth_userdata_path, auth_s3 = False, None, {}
     if authenticated and auth_userdata_path:
         conflict = await repo.find_active_by_userdata(auth_userdata_path)
         if conflict is not None and (reused_row is None or conflict["id"] != reused_row["id"]):
             log_event(
-                "bot_spawn_auth_session_busy", audience="user", level="warning",
+                "bot_spawn_auth_session_shared", audience="user", level="info",
                 span="bots.create", user_id=user_id,
-                fields={"conflicting_meeting_id": conflict["id"]},
+                fields={"also_in_meeting_id": conflict["id"]},
             )
-            raise AuthSessionBusy(conflict["id"], auth_userdata_path)
 
     # The service identity exists before any meeting row or workload. It is a
     # per-run identity (not the database row id): continued runs reuse a

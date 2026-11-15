@@ -13,7 +13,6 @@ import pytest
 from meeting_api.bot_spawn import request_bot
 from meeting_api.bot_spawn.fakes import FakeRuntimeClient, InMemoryMeetingRepo
 from meeting_api.bot_spawn.invocation import conforms_invocation
-from meeting_api.bot_spawn.ports import AuthSessionBusy
 
 SECRET = "test-admin-token"
 USER = 7
@@ -67,10 +66,9 @@ async def test_teams_spawn_does_not_conflict_with_a_live_authenticated_meet_bot(
     _set_auth_env(monkeypatch)
     repo, runtime = InMemoryMeetingRepo(), FakeRuntimeClient()
     await _spawn(repo, runtime, "google_meet", MEET_ID)           # holds the stored session
-    with pytest.raises(AuthSessionBusy):                          # control: a second Meet bot still queues
-        await _spawn(repo, runtime, "google_meet", "bbb-bbbb-bbb")
+    await _spawn(repo, runtime, "google_meet", "bbb-bbbb-bbb")    # neu-meet patch: another Meet call shares it
     await _spawn(repo, runtime, "teams", TEAMS_ID)                # Teams never touches the session
-    assert len(runtime.specs) == 2
+    assert len(runtime.specs) == 3
     assert not any(f in _invocation(runtime) for f in AUTH_FIELDS)
 
 
