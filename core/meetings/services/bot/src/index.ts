@@ -317,10 +317,14 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
         // recording's video media file (meeting-api already accepts media_type "video").
         const video = new VideoRecordingService(inv.meeting_id ?? 0, inv.connectionId ?? '');
         video.start();                                                                       // never throws: a missing ffmpeg is logged
+        // neu-meet patch: in pieces every 15 s while the call runs, so a bot that is killed mid-call (a crash, its
+        // node going away) keeps the video up to then; upload() below sends the rest.
+        if (inv.recordingUploadUrl) video.startParts(inv.recordingUploadUrl, inv.internalSecret ?? '');
         return async () => {
           await stopAudio();
           await video.stop();                                                                // SIGTERM → webm finalized
-          // a failed upload keeps the file (the only copy) in the exited container, for `docker cp`
+          // a failed upload keeps the file (the whole recording; the pieces sent so far are at meeting-api) in the
+          // exited container, for `docker cp`
           const uploaded = !inv.recordingUploadUrl || await video.upload(inv.recordingUploadUrl, inv.internalSecret ?? '')
             .then(() => true, (e) => { console.error(`[bot] video upload failed, kept ${video.getFilePath()}: ${serr(e)}`); return false; });
           if (uploaded) await video.cleanup();
