@@ -142,6 +142,10 @@ function getS3Env(config: S3Config): Record<string, string> {
     ...process.env as Record<string, string>,
     AWS_ACCESS_KEY_ID: config.s3AccessKey || '',
     AWS_SECRET_ACCESS_KEY: config.s3SecretKey || '',
+    // neu-meet patch: no detour to the EC2 metadata address for a region (the keys and the endpoint are given). Away
+    // from AWS that probe can outlast the 10 s each upload below is allowed, and then nothing is written back.
+    AWS_EC2_METADATA_DISABLED: 'true',
+    AWS_DEFAULT_REGION: process.env.AWS_DEFAULT_REGION || process.env.AWS_REGION || 'us-east-1',
   };
 }
 
@@ -171,6 +175,27 @@ export function s3Sync(localDir: string, s3Path: string, config: S3Config, direc
 
 export function syncBrowserDataFromS3(config: S3Config, dataDir: string = BROWSER_DATA_DIR): void {
   s3Sync(dataDir, `${config.userdataS3Path}/browser-data`, config, 'down', BROWSER_CACHE_EXCLUDES);
+}
+
+/**
+ * neu-meet patch: which copy of the session is the durable one right now: the ETag of its Cookies object, or ''
+ * when there is none or it can't be read. A bot notes it before it restores and writes its own copy back only if
+ * it is still the same (the bot's close()). Several bots share the one session: without this, every bot leaving
+ * puts back the copy it restored, however long ago, also over a fresh `make login`.
+ */
+export function sessionVersion(config: S3Config): string {
+  if (!config.userdataS3Path || !config.s3Endpoint || !config.s3Bucket) return '';
+  try {
+    return execFileSync(
+      'aws',
+      ['s3api', 'head-object', '--bucket', config.s3Bucket,
+        '--key', `${config.userdataS3Path}/browser-data/Default/Cookies`,
+        '--endpoint-url', config.s3Endpoint, '--query', 'ETag', '--output', 'text'],
+      { env: getS3Env(config), stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 },
+    ).toString().trim();
+  } catch {
+    return '';
+  }
 }
 
 /**

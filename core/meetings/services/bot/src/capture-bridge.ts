@@ -28,6 +28,7 @@ import {
   launchPersistentBrowser,
   syncBrowserDataFromS3,
   syncBrowserDataToS3,
+  sessionVersion,
   cleanStaleLocks,
   getAuthenticatedBrowserArgs,
   makeEphemeralProfileDir,
@@ -583,7 +584,9 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
     s3AccessKey: inv.s3AccessKey,
     s3SecretKey: inv.s3SecretKey,
   };
+  let restoredVersion = '';  // neu-meet patch: the durable copy this bot restored, see close()
   if (inv.authenticated && inv.userdataS3Path) {
+    restoredVersion = sessionVersion(s3Config);  // before the restore: a copy written during it counts as newer
     // Fail-loud restore: an unreachable/misconfigured store surfaces as a typed SessionSyncError
     // naming the session-restore step (the composition root drives it to a clean terminal failed)
     // — an authenticated bot never silently proceeds to join signed-out on a failed restore.
@@ -685,6 +688,11 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
       // (a restore that came down incomplete), with the durable one still good.
       if (inv.authenticated && inv.userdataS3Path && guestFallback.joined) {
         console.log('[bot] session not written back: this bot joined as a guest');
+      } else if (inv.authenticated && inv.userdataS3Path && sessionVersion(s3Config) !== restoredVersion) {
+        // neu-meet patch: only over the copy this bot restored. The bots of a deployment share the session, and
+        // one that has been in a call for an hour would otherwise put its hour-old copy over what a bot that left
+        // since, or a fresh `make login`, has stored.
+        console.log('[bot] session not written back: the durable copy changed since this bot restored it');
       } else if (inv.authenticated && inv.userdataS3Path) {
         try {
           syncBrowserDataToS3(s3Config, dataDir);

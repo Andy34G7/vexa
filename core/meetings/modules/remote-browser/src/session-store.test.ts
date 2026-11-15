@@ -16,7 +16,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { syncBrowserDataToS3, syncBrowserDataFromS3, SessionSyncError, type S3Config } from './session-store';
+import { syncBrowserDataToS3, syncBrowserDataFromS3, sessionVersion, SessionSyncError, type S3Config } from './session-store';
 
 const fails: string[] = [];
 const check = (cond: boolean, msg: string) => { if (!cond) fails.push(msg); };
@@ -24,11 +24,14 @@ const check = (cond: boolean, msg: string) => { if (!cond) fails.push(msg); };
 const work = mkdtempSync(join(tmpdir(), 'session-store-test-'));
 const binDir = join(work, 'bin');
 const logFile = join(work, 'aws-calls.log');
+const etagFile = join(work, 'etag');
 mkdirSync(binDir, { recursive: true });
 
 /** Install the fake `aws` on PATH. mode: 'ok' records + exits 0; 'fail' records + exits 1. */
 function installFakeAws(mode: 'ok' | 'fail'): void {
-  const script = `#!/bin/sh\necho "$@" >> "${logFile}"\n${mode === 'fail' ? 'exit 1' : 'exit 0'}\n`;
+  // neu-meet patch: `s3api head-object` answers with the ETag in etagFile, as the real CLI prints it
+  const head = `case "$*" in *head-object*) cat "${etagFile}" 2>/dev/null;; esac`;
+  const script = `#!/bin/sh\necho "$@ [imds_off=$AWS_EC2_METADATA_DISABLED region=$AWS_DEFAULT_REGION]" >> "${logFile}"\n${mode === 'fail' ? 'exit 1' : `${head}\nexit 0`}\n`;
   writeFileSync(join(binDir, 'aws'), script);
   chmodSync(join(binDir, 'aws'), 0o755);
 }
@@ -63,14 +66,28 @@ check(upCalls.length === 3, `expected 3 aws invocations, got ${upCalls.length}`)
 check(upCalls.every((c) => c.includes(liveDir)), 'every upload must read from the LIVE dataDir handed in (not BROWSER_DATA_DIR)');
 check(upCalls.some((c) => c.includes(`${liveDir}/Default/Cookies`)), 'the rotated Cookies file must be among the uploads');
 check(upCalls.every((c) => c.includes('s3://vexa-test/userdata/test-identity/browser-data')), 'uploads must target the userdata prefix');
+// neu-meet patch: no EC2 metadata probe for a region (away from AWS it can outlast the upload's timeout)
+check(upCalls.every((c) => /\[imds_off=true region=\S+\]/.test(c)), `aws must run with the metadata probe off and a region set, got ${upCalls[0]}`);
 
 // ── 1b. incomplete config is a no-op (guest/anonymous path untouched) ───────
 resetLog();
 const noop = syncBrowserDataToS3({ userdataS3Path: 'x' }, liveDir);   // no endpoint/bucket
 check(noop === 0 && calls().length === 0, 'incomplete S3 config must be a no-op (0 uploads, no aws calls)');
 
+// ── 1c. neu-meet patch: sessionVersion names the durable copy by its Cookies object's ETag ──
+resetLog();
+writeFileSync(etagFile, '"abc123"\n');
+check(sessionVersion(config) === '"abc123"', `sessionVersion must be the ETag aws prints, got '${sessionVersion(config)}'`);
+check(calls().some((c) => c.includes('s3api head-object') && c.includes('--bucket vexa-test')
+  && c.includes('--key userdata/test-identity/browser-data/Default/Cookies')), 'sessionVersion must head the Cookies object under the userdata prefix');
+writeFileSync(etagFile, '"def456"\n');
+check(sessionVersion(config) === '"def456"', 'a copy written since has another version');
+resetLog();
+check(sessionVersion({ userdataS3Path: 'x' }) === '' && calls().length === 0, 'incomplete S3 config: no version, no aws call');
+
 // ── 2. upload failures are warnings, never throws (teardown safety) ─────────
 installFakeAws('fail');
+check(sessionVersion(config) === '', 'a version that cannot be read is empty, never a throw');
 resetLog();
 let threw = false;
 let count = -1;
