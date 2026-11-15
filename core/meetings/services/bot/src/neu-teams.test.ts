@@ -240,10 +240,12 @@ void (async () => {
   // ── 6.5e: leaving one minute after everyone else has left ─────────────────────────────────────────────
   type Tile = { name: string; type?: string; outline?: boolean };
   /** A Teams page with these participant tiles (the stream wrapper: the name in data-tid) and this text. */
-  const setPage = (tiles: Tile[], text = '') => {
+  const setPage = (tiles: Tile[], text = '', roster?: string, inCall = true) => {
     (globalThis as unknown as { document: unknown }).document = {
       body: { innerText: text },
-      querySelectorAll: (sel: string) => (sel === '[data-stream-type][data-tid]' ? tiles.map((t) => ({
+      querySelectorAll: (sel: string) => sel === '#hangup-button' ? (inCall ? [{ getAttribute: () => null }] : [])
+        : sel === '#roster-button' ? (roster === undefined ? [] : [{ getAttribute: () => null, innerText: roster }])
+        : (sel === '[data-stream-type][data-tid]' ? tiles.map((t) => ({
         getAttribute: (a: string) => (a === 'data-tid' ? t.name : a === 'data-stream-type' ? t.type ?? 'Video' : null),
         querySelector: (s: string) => (s === '[data-tid="voice-level-stream-outline"]' && t.outline ? {} : null),
       })) : []),
@@ -276,6 +278,18 @@ void (async () => {
   setPage([BOT], 'Ana is waiting in the lobby'); check('presence: lobby banner is unknown', unknown());
   setPage([BOT], 'Waiting to be admitted'); check('presence: waiting-to-be-admitted text is unknown', unknown());
   setPage([BOT], 'Breakout rooms are open'); check('presence: breakout rooms are unknown', unknown());
+  // the live guest page (2026-11-15): the tiles are named by kind, and the toolbar says "3 People"
+  setPage([], '', '1 People'); check('test_roster_count_of_one_is_alone: no tiles at all, the People button says 1', presence() === 'alone: head count');
+  setPage([], '', '3 People'); check('presence: the People button says 3 -> others, with no tiles', presence() === 'others');
+  setPage([{ name: 'participant-avatar' }, { name: 'voice-level-stream-outline' }], '', '3\nPeople');
+  check('presence: tiles named by their kind are not needed when the count is there', presence() === 'others');
+  setPage([], '', 'People'); check('test_people_button_without_a_number_is_alone: Teams drops the number when you are the only one in the call',
+    presence() === 'alone: head count');
+  setPage([ANA], '', 'People'); check('presence: ... even with a tile on the page (the toolbar is the head count)', presence() === 'alone: head count');
+  setPage([], '', 'People', false); check('presence: a People button off the in-call toolbar (no Leave button) falls back to the tiles: unknown', unknown());
+  setPage([BOT], '', 'People', false); check('presence: ... and to the bot-only tile -> alone', presence() === 'alone');
+  setPage([], 'Ana is waiting in the lobby', '1 People'); check('presence: a lobby banner beats the count', unknown());
+  setPage([], 'Breakout rooms are open', '1 People'); check('presence: breakout rooms beat the count', unknown());
   setPage([BOT, { name: 'Ana Real', outline: true }]);
   const dump = teamsTilesDebug(NAME);
   check("tile log: no participant's name, only the shape", !dump.includes('Ana') && JSON.parse(dump).tiles.map((t: { named: boolean }) => t.named).join() === 'true,false'
@@ -315,6 +329,16 @@ void (async () => {
     !(await runMonitor(['others', 'alone'], 200, undefined, () => ({ connected: 0, observedAt: Date.now(), presentAt: Date.now() - 20 }))));
   mon('test_remote_streams_veto: zero streams, none for longer than the window: leaves',
     await runMonitor(['others', 'alone'], 200, undefined, () => ({ connected: 0, observedAt: Date.now(), presentAt: Date.now() - 10_000 })));
+  // Teams' one server-side mix track stays live in an empty call, so the streams can never say "nobody": the People
+  // button's head count is the verdict that skips that veto (the quiet window and the audio window still apply)
+  mon('test_head_count_alone_leaves_with_the_mix_track_still_live: the People button says alone, one stream "connected"',
+    await runMonitor(['others', 'alone: head count'], 200, undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() })));
+  mon('test_head_count_alone_still_needs_the_quiet: heard someone within the window, no leave',
+    !(await runMonitor(['others', 'alone: head count'], 150, () => Date.now() - 20, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
+  mon('test_head_count_alone_still_needs_someone_seen_first: only the bot from the start, no leave',
+    !(await runMonitor(['alone: head count'], 300, undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
+  mon('test_head_count_alone_still_needs_audio_reading: no audio reading (capture down), no leave',
+    !(await runMonitor(['others', 'alone: head count'], 200, () => undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
   mon('monitor: the default window is one minute, its own constant', TEAMS_EVERYONE_LEFT_MS === 60_000);
   const W = 60_000;
   check('veto: nothing to read -> stay', remoteStreamsVeto(undefined, 1_000_000, W) !== null

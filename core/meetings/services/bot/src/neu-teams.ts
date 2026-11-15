@@ -183,8 +183,10 @@ export async function postTeamsChat(page: Page, text: string, tries = 3): Promis
  *  BOT_ALONE_SILENCE_WINDOW_MS (10 min, "nobody has spoken"), which stays as the backstop. */
 export const TEAMS_EVERYONE_LEFT_MS = 60 * 1000;
 
-/** "unknown: <why>" is never alone. */
-export type TeamsPresence = 'alone' | 'others' | `unknown: ${string}`;
+/** "unknown: <why>" is never alone. 'alone: head count' is the People button saying so (below): the capture lane's
+ *  stream veto does not apply to it, since Teams' one server-side mix track stays live in an empty call, so a veto
+ *  that wants zero live streams would never let the bot leave. */
+export type TeamsPresence = 'alone' | 'alone: head count' | 'others' | `unknown: ${string}`;
 
 /** Runs in the Teams page (self-contained: Playwright sends its source). "alone" when the bot's own tile is on the
  *  page and no other participant tile is. Read from the tiles, never by opening the roster (the bot reads the page, it
@@ -195,13 +197,25 @@ export type TeamsPresence = 'alone' | 'others' | `unknown: ${string}`;
  *  clear markers are taken for "not a person" (a screen-share stream, a tile named exactly as the effects or
  *  self-view preview); a tile nobody recognises counts as someone, so the bot stays. */
 export function teamsPresence(botName: string): TeamsPresence {
-  type Tile = { getAttribute(name: string): string | null };
+  type Tile = { getAttribute(name: string): string | null; innerText?: string; textContent?: string | null };
   const doc = (globalThis as unknown as {
     document: { body?: { innerText?: string }; querySelectorAll(sel: string): ArrayLike<Tile> };
   }).document;
   const text = doc.body?.innerText || '';
   if (/breakout/i.test(text)) return 'unknown: breakout rooms';
   if (/\blobby\b|waiting to (be admitted|join)|(is|are) waiting\b/i.test(text)) return 'unknown: lobby or waiting people';
+  // The toolbar's People button carries the head count of the call ("3 People"), tiles or no tiles: live on a guest's
+  // page the tiles are named by their kind ("participant-avatar"), never by the person, and a bot that sees none of
+  // them never concluded that it was alone. The count includes the bot, so 1 is alone; and alone in a call Teams
+  // shows the button as just "People", with no number (seen live 2026-11-15), which on the in-call toolbar (the Leave
+  // button is there) means the same. The lobby and breakout checks above still come first, and the capture lane's own
+  // veto (remoteStreamsVeto) and the quiet window still have to agree.
+  const roster = Array.from(doc.querySelectorAll('#roster-button'))[0];
+  if (roster) {
+    const count = /\b(\d{1,4})\b/.exec(roster.innerText || roster.textContent || '');
+    if (count) return Number(count[1]) <= 1 ? 'alone: head count' : 'others';
+    if (doc.querySelectorAll('#hangup-button').length) return 'alone: head count';
+  }
   const tiles = Array.from(doc.querySelectorAll('[data-stream-type][data-tid]'));
   // a shared screen is a stream of its own, not a person
   const people = tiles.filter((t) => !/screen|share|content/i.test(t.getAttribute('data-stream-type') || ''));
@@ -285,7 +299,7 @@ export function startTeamsEveryoneLeftMonitor(
       dumpedAt = Date.now();
       try { console.log(`[bot] teams everyone-left tiles: ${await page.evaluate(teamsTilesDebug, opts.botName ?? '')}`); } catch { /* page closing */ }
     }
-    if (state !== 'alone' || !seenOther) { since = null; return; }
+    if ((state !== 'alone' && state !== 'alone: head count') || !seenOther) { since = null; return; }
     const now = Date.now();
     since ??= now;
     if (now - since < aloneMs) return;
