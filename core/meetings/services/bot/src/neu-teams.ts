@@ -103,14 +103,14 @@ export const TEAMS_CHAT_SEND = 'button[data-tid="newMessageCommands-send"], butt
 
 export type TeamsChatResult = 'posted' | 'unavailable';
 
+/** The page could not be read to confirm the send (as opposed to being read and still holding the text). */
+class SendUnconfirmed extends Error {}
+
 /** Posts one chat message as the bot, a few tries, as Teams allows it. Never throws and never leaves the call: a
  *  tenant policy that turns chat off for anonymous guests leaves no compose box, and the recording goes on without
  *  the notice (the bot's name is the notice then). The chat panel ends as it was found: the
  *  video records the bot's screen, and a panel left open would shrink the grid for the whole call. A panel already
  *  open (the chat reader may have opened it) is left open. */
-/** The page could not be read to confirm the send (as opposed to being read and still holding the text). */
-class SendUnconfirmed extends Error {}
-
 export async function postTeamsChat(page: Page, text: string, tries = 3): Promise<TeamsChatResult> {
   await page.waitForTimeout(3_000).catch(() => {}); // let the meeting view settle after admission
   const button = () => page.locator(TEAMS_CHAT_BUTTON).first();
@@ -183,10 +183,19 @@ export async function postTeamsChat(page: Page, text: string, tries = 3): Promis
  *  BOT_ALONE_SILENCE_WINDOW_MS (10 min, "nobody has spoken"), which stays as the backstop. */
 export const TEAMS_EVERYONE_LEFT_MS = 60 * 1000;
 
-/** "unknown: <why>" is never alone. 'alone: head count' is the People button saying so (below): the capture lane's
- *  stream veto does not apply to it, since Teams' one server-side mix track stays live in an empty call, so a veto
- *  that wants zero live streams would never let the bot leave. */
-export type TeamsPresence = 'alone' | 'alone: head count' | 'others' | `unknown: ${string}`;
+/** The wait before the no-number rule may end a call that had a head count of 2 or more. It is the same minute as
+ *  TEAMS_EVERYONE_LEFT_MS, as on Meet. A longer one was tried (five minutes, in case breakout rooms are opening and a guest
+ *  with no room of their own sees the main room's count drop to a bare "People"), and dropped: it held every call open for
+ *  five minutes after the last person left, and the breakout case was never seen live. It stays its own constant so it can be
+ *  raised for that case if it turns out to happen. */
+export const TEAMS_EVERYONE_LEFT_AFTER_COUNT_MS = 60 * 1000;
+
+/** "unknown: <why>" is never alone. The "alone: ..." verdict is the People button saying so (below), and the
+ *  capture lane's stream veto does not apply to it, since Teams' one server-side mix track stays live in an empty
+ *  call, so a veto that wants zero live streams would never let the bot leave. 'alone: People button without a count'
+ *  is the button with no number at all, a rule that rests on one live observation (see the README); a number on the
+ *  button, of any size or shape, is always 'others'. */
+export type TeamsPresence = 'alone' | 'alone: People button without a count' | 'others' | `unknown: ${string}`;
 
 /** Runs in the Teams page (self-contained: Playwright sends its source). "alone" when the bot's own tile is on the
  *  page and no other participant tile is. Read from the tiles, never by opening the roster (the bot reads the page, it
@@ -206,15 +215,19 @@ export function teamsPresence(botName: string): TeamsPresence {
   if (/\blobby\b|waiting to (be admitted|join)|(is|are) waiting\b/i.test(text)) return 'unknown: lobby or waiting people';
   // The toolbar's People button carries the head count of the call ("3 People"), tiles or no tiles: live on a guest's
   // page the tiles are named by their kind ("participant-avatar"), never by the person, and a bot that sees none of
-  // them never concluded that it was alone. The count includes the bot, so 1 is alone; and alone in a call Teams
-  // shows the button as just "People", with no number (seen live 2026-11-15), which on the in-call toolbar (the Leave
-  // button is there) means the same. The lobby and breakout checks above still come first, and the capture lane's own
-  // veto (remoteStreamsVeto) and the quiet window still have to agree.
+  // them never concluded that it was alone. Alone in a call Teams shows the button as just "People", with no number
+  // (seen live 2026-11-15), which on the in-call toolbar (the Leave button is there) means the same. Only that is
+  // alone: whether the number counts the bot is not known (nobody has seen "1 People" with the bot alone, and with
+  // the bot left out it is a 1:1 call), and big counts may be shortened ("1K+ People", "1.2K People"), so any digit
+  // in the label, in any script (Arabic-Indic, fullwidth, Devanagari digits), is somebody. And alone needs the label to
+  // say "People": an empty label, or any other word, is a button this check does not know, so it falls through to the
+  // tiles below and never concludes alone from it. The lobby and breakout checks above still come first, and the quiet
+  // window still has to agree.
   const roster = Array.from(doc.querySelectorAll('#roster-button'))[0];
   if (roster) {
-    const count = /\b(\d{1,4})\b/.exec(roster.innerText || roster.textContent || '');
-    if (count) return Number(count[1]) <= 1 ? 'alone: head count' : 'others';
-    if (doc.querySelectorAll('#hangup-button').length) return 'alone: head count';
+    const label = (roster.innerText || roster.textContent || '').trim();
+    if (/\p{Nd}/u.test(label)) return 'others';
+    if (/people/i.test(label) && doc.querySelectorAll('#hangup-button').length) return 'alone: People button without a count';
   }
   const tiles = Array.from(doc.querySelectorAll('[data-stream-type][data-tid]'));
   // a shared screen is a stream of its own, not a person
@@ -231,6 +244,21 @@ export function teamsPresence(botName: string): TeamsPresence {
   if (others.length) return 'others';
   // someone presenting from a tile the page did not render as a person: the share is proof of somebody
   return tiles.length > people.length ? 'unknown: screen share' : 'alone';
+}
+
+/** Runs in the Teams page (self-contained): the number on the People button, or null when it shows none. Digit groups
+ *  split by a comma, dot, space or no-break space are one number ("1,234", "1 234", "1 000" are 1234 and 1000). A shortened
+ *  count, the suffix right after the number ("1.2K", "1K+", "2M"), is at least 1000, and a number in other digits ("٣",
+ *  "１２") is taken for a big one: the caller only asks whether it is 2 or more. "12 m..." is 12, not 12 million. */
+export function teamsHeadCount(): number | null {
+  type El = { innerText?: string; textContent?: string | null };
+  const doc = (globalThis as unknown as { document: { querySelectorAll(sel: string): ArrayLike<El> } }).document;
+  const roster = Array.from(doc.querySelectorAll('#roster-button'))[0];
+  const label = roster ? (roster.innerText || roster.textContent || '') : '';
+  const first = /\d{1,3}(?:[ ,.\u00a0\u202f]\d{3})+(?!\d)|\d+/.exec(label);
+  if (!first) return /\p{Nd}/u.test(label) ? 1000 : null;
+  const n = Number(first[0].replace(/[ ,.\u00a0\u202f]/g, ''));
+  return /\d[kKmM+](?![A-Za-z])|\d[,.]\d+[kKmM+](?![A-Za-z])/.test(label) ? Math.max(n, 1000) : n;
 }
 
 /** What the capture lane last said about the remote streams (aloneness.ts `streamsConnected`, `streamsObservedAt`,
@@ -270,11 +298,13 @@ export function startTeamsEveryoneLeftMonitor(
   page: Page,
   onEveryoneLeft: () => void | Promise<void>,
   opts: {
-    aloneMs?: number; pollMs?: number; lastHeardAt?: () => number | undefined; botName?: string;
+    aloneMs?: number; afterCountMs?: number; pollMs?: number; lastHeardAt?: () => number | undefined; botName?: string;
     remoteStreams?: () => RemoteStreamsReading | undefined;
   } = {},
 ): () => void {
   const aloneMs = opts.aloneMs ?? TEAMS_EVERYONE_LEFT_MS;
+  const afterCountMs = opts.afterCountMs ?? TEAMS_EVERYONE_LEFT_AFTER_COUNT_MS;
+  let manyBefore = false;  // the People button showed a count of 2 or more at some point in this call
   let seenOther = false;  // a bot that's early, before anyone joins, isn't "left alone" (Vexa's own rule covers that)
   let since: number | null = null;
   let busy = false;
@@ -292,24 +322,32 @@ export function startTeamsEveryoneLeftMonitor(
       const why = remoteStreamsVeto(opts.remoteStreams?.(), Date.now(), aloneMs);
       if (why) state = `unknown: ${why}`;
     }
-    if (state === 'others') seenOther = true;  // before the log line, which would call this one "nobody else seen yet"
-    if (state !== last) console.log(`[bot] teams everyone-left: ${state}${seenOther ? '' : ' (nobody else seen yet)'}`);
+    if (state === 'others') {
+      seenOther = true;  // before the log line, which would call this one "nobody else seen yet"
+      try { const n = await page.evaluate(teamsHeadCount); if (n !== null && n >= 2) manyBefore = true; } catch { /* page closing */ }
+    }
+    // the no-number rule after a count of 2 or more waits longer (see TEAMS_EVERYONE_LEFT_AFTER_COUNT_MS)
+    const waitMs = state === 'alone: People button without a count' && manyBefore ? afterCountMs : aloneMs;
+    if (state !== last) {
+      const longer = waitMs !== aloneMs ? ` (the call had a count of 2 or more: waiting ${Math.round(waitMs / 1000)}s, in case rooms are opening)` : '';
+      console.log(`[bot] teams everyone-left: ${state}${seenOther ? '' : ' (nobody else seen yet)'}${longer}`);
+    }
     last = state;
     if (state.startsWith('unknown') && Date.now() - dumpedAt > 60_000) {  // diagnostic, drop once the DOM is known
       dumpedAt = Date.now();
       try { console.log(`[bot] teams everyone-left tiles: ${await page.evaluate(teamsTilesDebug, opts.botName ?? '')}`); } catch { /* page closing */ }
     }
-    if ((state !== 'alone' && state !== 'alone: head count') || !seenOther) { since = null; return; }
+    if (!state.startsWith('alone') || !seenOther) { since = null; return; }
     const now = Date.now();
     since ??= now;
-    if (now - since < aloneMs) return;
+    if (now - since < waitMs) return;
     if (opts.lastHeardAt) {  // nobody heard for the window either; no audio reading at all (capture down) is "don't know"
       const heard = opts.lastHeardAt();
-      if (heard === undefined || now - heard < aloneMs) return;
+      if (heard === undefined || now - heard < waitMs) return;
     }
     done = true;
     clearInterval(timer);
-    console.log(`[bot] Only the bot has been in the Teams meeting for ${Math.round((now - since) / 1000)}s, leaving`);
+    console.log(`[bot] Only the bot has been in the Teams meeting for ${Math.round((now - since) / 1000)}s (${state}), leaving`);
     try { await onEveryoneLeft(); } catch { /* the orchestrator's leave logs its own failure */ }
   }, opts.pollMs ?? 5000);
   return () => { done = true; clearInterval(timer); };

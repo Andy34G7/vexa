@@ -39,9 +39,10 @@ export async function classifyTeamsEnd(page: Page): Promise<TeamsEnd | null> {
 // bot stayed "active" in a dead call, recording a blank page, until a human stopped it.
 //
 // What the page shows, per poll (the monitor only runs once the bot was admitted):
-//   live    the in-call toolbar is up, or participant tiles are on the page (or the page could not be read: no evidence).
+//   live    the in-call toolbar is up, or participant tiles or the call controls (hang-up, People) are in the page, shown or
+//           not (or the page could not be read: no evidence).
 //   dropped no toolbar, and the dropped screen's text or Rejoin button.
-//   blank   no toolbar, no participant tiles, and nothing that says why (the same call, with copy we do not know, or a
+//   blank   no toolbar, no participant tiles, no call controls in the page, and nothing that says why (the same call, with copy we do not know, or a
 //           page that never came back). The locale is pinned to English, so the texts above are what a bot sees.
 //   prejoin the pre-join page ("Join now"), and lobby the waiting room's text: read only after the Rejoin click, which
 //           is when they are what a rejoin looks like (see below). Before it they are not looked for.
@@ -116,8 +117,14 @@ export class TeamsDropWatch {
 
 // Runs in the Teams page. The participant tile is the stream wrapper that carries the name in data-tid (the signal
 // neu-teams.ts's everyone-left check and @vexa/teams-capture read); copied, because a page function is serialised by source.
-function countTeamsTiles(): number {
-  return document.querySelectorAll("[data-stream-type][data-tid]").length;
+// The call controls are counted by presence in the DOM, not by visibility: Teams hides the toolbar when the mouse is off
+// it (the bot moves it away on purpose), and a hidden toolbar is still on the page. Hang-up and People are the two
+// neu-teams.ts's teamsPresence reads the same way.
+function readTeamsCallDom(): { tiles: number; controls: number } {
+  return {
+    tiles: document.querySelectorAll("[data-stream-type][data-tid]").length,
+    controls: document.querySelectorAll("#hangup-button, #roster-button").length,
+  };
 }
 
 // What admission.ts reads as the pre-join page ("Join now"), and as the lobby (its text, exact and substring).
@@ -138,9 +145,11 @@ export async function observeTeamsCall(page: Page, rejoining = false): Promise<T
     // being looked for. Not live, not pre-join, not lobby: nothing to act on until the Rejoin's wait runs out.
     return "blank";
   }
-  let tiles: number | undefined;
-  try { tiles = await page.evaluate(countTeamsTiles); } catch { /* unreadable page: no evidence it is dead */ }
-  return tiles === 0 ? "blank" : "live";
+  // blank only when the page shows no tile and has no call controls at all: a live call whose toolbar is merely hidden
+  // still has them, so it is never blank
+  let dom: { tiles: number; controls: number } | undefined;
+  try { dom = await page.evaluate(readTeamsCallDom); } catch { /* unreadable page: no evidence it is dead */ }
+  return dom && dom.tiles === 0 && dom.controls === 0 ? "blank" : "live";
 }
 
 // Clicks the first visible button of these; a failure is a result, not a throw. `what` is for the log.

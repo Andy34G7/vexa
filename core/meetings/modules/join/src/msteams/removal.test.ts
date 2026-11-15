@@ -181,9 +181,12 @@ const GENERIC_ALERTS = [
   check('the dropped screen alone does not end the call on the removal check', await checkForTeamsRemoval(mockPage([DROPPED_TEXT, REJOIN])), false);
 
   // what the page shows: live / dropped / blank
-  const tilesPage = (visible: string[], tiles: number | undefined | 'throws'): any => ({
+  const tilesPage = (visible: string[], tiles: number | undefined | 'throws', controls = 0): any => ({
     ...mockPage(visible),
-    evaluate: async () => { if (tiles === 'throws') throw new Error('page closed'); return tiles; },
+    evaluate: async () => {
+      if (tiles === 'throws') throw new Error('page closed');
+      return tiles === undefined ? undefined : { tiles, controls };
+    },
   });
   check('observe: the toolbar means live, even with dropped copy on the page (a chat line)',
     (await observeTeamsCall(tilesPage([TOOLBAR, DROPPED_TEXT], 0))) === 'live', true);
@@ -192,6 +195,10 @@ const GENERIC_ALERTS = [
   check('observe: no toolbar, no dropped copy, no tiles (the log\'s tiles:[]): blank', (await observeTeamsCall(tilesPage([], 0))) === 'blank', true);
   check('observe: no toolbar but participant tiles are there: live (a toolbar that auto-hides)',
     (await observeTeamsCall(tilesPage([], 3))) === 'live', true);
+  check('observe: toolbar hidden (the mouse is off it) but the call controls are still in the page, no tiles: live, never blank',
+    (await observeTeamsCall(tilesPage([], 0, 2))) === 'live' && (await observeTeamsCall(tilesPage([], 0, 1))) === 'live', true);
+  check('observe: ... and still dropped when the dropped screen shows, whatever the DOM holds',
+    (await observeTeamsCall(tilesPage([DROPPED_TEXT], 0, 2))) === 'dropped', true);
   check('observe: a page that cannot be read is no evidence of a dead call', (await observeTeamsCall(tilesPage([], 'throws'))) === 'live'
     && (await observeTeamsCall(tilesPage([], undefined))) === 'live', true);
 
@@ -309,7 +316,7 @@ const GENERIC_ALERTS = [
 
   // the monitor, on a fast clock: the whole path, from the drop to onRemoval
   const FAST: TeamsDropTimings = { graceMs: 60, rejoinWaitMs: 80, admissionMs: 150, blankMs: 200, rearmMs: 100_000 };
-  type World = { visible: string[]; tiles?: number; nameValue?: string };
+  type World = { visible: string[]; tiles?: number; controls?: number; nameValue?: string };
   const watchDrop = async (world: (elapsedMs: number, clicks: number, clicked: string[]) => World, ms: number, botName = '') => {
     const t0 = Date.now();
     const clicks: number[] = [];
@@ -330,7 +337,11 @@ const GENERIC_ALERTS = [
         return node;
       },
       waitForTimeout: async () => {},
-      evaluate: async (fn: unknown) => (typeof fn === 'function' && /data-stream-type/.test(String(fn)) ? cur().tiles : undefined),
+      evaluate: async (fn: unknown) => {
+        const w = cur();
+        return typeof fn === 'function' && /data-stream-type/.test(String(fn)) && w.tiles !== undefined
+          ? { tiles: w.tiles, controls: w.controls ?? 0 } : undefined;
+      },
     };
     const stop = startTeamsRemovalMonitor(page, () => { firedAt ??= Date.now() - t0; }, 10, FAST, botName);
     await sleep(ms);
@@ -351,6 +362,9 @@ const GENERIC_ALERTS = [
   { const r = await watchDrop(() => ({ visible: [], tiles: 0 }), 500);
     check('monitor: no toolbar and no tiles (the live log) and no way to tell why: no click, ended after the blank bound',
       r.clicks.length === 0 && r.firedAt !== null && r.firedAt >= FAST.blankMs, true); }
+  { const r = await watchDrop(() => ({ visible: [], tiles: 0, controls: 2 }), 500);
+    check('monitor: a live call with its toolbar hidden (no tiles, controls still in the page) is never ended, however long',
+      r.clicks.length === 0 && r.firedAt === null, true); }
   { const r = await watchDrop(() => ({ visible: [], tiles: 4 }), 400);
     check('monitor: tiles on the page and no toolbar is a live call', r.clicks.length === 0 && r.firedAt === null, true); }
   // what Teams did live after the Rejoin: the pre-join page, which wants Join now, then the lobby

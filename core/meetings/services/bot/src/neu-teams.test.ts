@@ -7,8 +7,8 @@ import type { Page } from '@vexa/remote-browser';
 import { consentMessage, logoBrowserArgs } from './neu-consent.js';
 import {
   dismissTeamsPopups, keepTeamsCameraOn, postTeamsChat, remoteStreamsVeto, startTeamsEveryoneLeftMonitor, teamsCamera, teamsPresence,
-  teamsTilesDebug,
-  TEAMS_CHAT_BOX, TEAMS_CHAT_BUTTON, TEAMS_CHAT_SEND, TEAMS_EVERYONE_LEFT_MS,
+  teamsHeadCount, teamsTilesDebug,
+  TEAMS_CHAT_BOX, TEAMS_CHAT_BUTTON, TEAMS_CHAT_SEND, TEAMS_EVERYONE_LEFT_AFTER_COUNT_MS, TEAMS_EVERYONE_LEFT_MS,
 } from './neu-teams.js';
 
 let failed = 0;
@@ -279,13 +279,51 @@ void (async () => {
   setPage([BOT], 'Waiting to be admitted'); check('presence: waiting-to-be-admitted text is unknown', unknown());
   setPage([BOT], 'Breakout rooms are open'); check('presence: breakout rooms are unknown', unknown());
   // the live guest page (2026-11-15): the tiles are named by kind, and the toolbar says "3 People"
-  setPage([], '', '1 People'); check('test_roster_count_of_one_is_alone: no tiles at all, the People button says 1', presence() === 'alone: head count');
+  // nobody has seen "1 People" with the bot alone (alone it showed just "People"): a 1 is somebody, never alone
+  setPage([], '', '1 People'); check('test_roster_count_of_one_is_others: no tiles at all, the People button says 1', presence() === 'others');
   setPage([], '', '3 People'); check('presence: the People button says 3 -> others, with no tiles', presence() === 'others');
   setPage([{ name: 'participant-avatar' }, { name: 'voice-level-stream-outline' }], '', '3\nPeople');
   check('presence: tiles named by their kind are not needed when the count is there', presence() === 'others');
   setPage([], '', 'People'); check('test_people_button_without_a_number_is_alone: Teams drops the number when you are the only one in the call',
-    presence() === 'alone: head count');
-  setPage([ANA], '', 'People'); check('presence: ... even with a tile on the page (the toolbar is the head count)', presence() === 'alone: head count');
+    presence() === 'alone: People button without a count');
+  setPage([ANA], '', 'People'); check('presence: ... even with a tile on the page (the toolbar is the head count)',
+    presence() === 'alone: People button without a count');
+  setPage([], '', '0 People'); check('presence: any number is others, even a 0 (only no number at all means alone)', presence() === 'others');
+  setPage([BOT], '', '1 People'); check('presence: a 1 on the button is others even with only the bot\'s tile on the page', presence() === 'others');
+  // shortened big counts must not read as their first digits
+  for (const label of ['1K+ People', '1.2K People', '1K People', '1,2K People', '1.5k People', '2M People', '1+ People', '1\nK+\nPeople', 'People 1K+', '1 000+ People']) {
+    setPage([], '', label); check(`test_roster_abbreviated_count: "${label.replace(/\n/g, '\\n')}" is others, not a 1`, presence() === 'others');
+  }
+  // thousands separators: a plain digit match read "1,234" as 1 and a large call as alone
+  for (const label of ['1,234 People', '1,234\nPeople', 'People 1,234', '1.234 People', '1\u00a0234 People', '1\u202f234 People', '10,000 People', '12345 People', '2,000']) {
+    setPage([], '', label); check(`test_roster_thousands_separators: "${label.replace(/\n/g, '\\n')}" is a large call, others`, presence() === 'others');
+  }
+  setPage([], '', '1 People'); check('presence: ... and a plain 1 is still others', presence() === 'others');
+  setPage([], '', '12 People'); check('presence: 12 is others', presence() === 'others');
+  setPage([], '', '999 People'); check('presence: 999 is others', presence() === 'others');
+  // the number the monitor remembers: 2 or more means the call had people, and a shortened count is a big one
+  const headCount = (label?: string) => { setPage([], '', label); return teamsHeadCount(); };
+  check('head count: "3 People" is 3, "1 People" is 1, "12345 People" is 12345',
+    headCount('3 People') === 3 && headCount('1 People') === 1 && headCount('12345 People') === 12345);
+  check('head count: "People" with no number, and no People button at all, are null', headCount('People') === null && headCount(undefined) === null);
+  check('head count: shortened or grouped counts are big, never their first digit',
+    ['1K+ People', '1.2K People', '2M People', '1,234 People', '1\u00a0234 People', '1 000+ People'].every((l) => (headCount(l) ?? 0) >= 1000));
+  // "1 234" with a regular space is a count of 1234, not 1; "12 m" is no million
+  check('test_head_count_space_groups: "1 234 People" is 1234, "1 000" is 1000, "12 345 People" is 12345, "2 100+" is big',
+    headCount('1 234 People') === 1234 && headCount('1 000') === 1000 && headCount('12 345 People') === 12345 && (headCount('2 100+ People') ?? 0) >= 2100);
+  check('test_head_count_not_misread: "12 m" is 12, "12 members" is 12, "1 2 People" is 1 (not 12), "3 People" stays 3',
+    headCount('12 m') === 12 && headCount('12 members') === 12 && headCount('1 2 People') === 1 && headCount('3 People') === 3);
+  check('head count: digits of other scripts are taken for a big count, never null', ['٣ People', '１２ People', '३ People'].every((l) => (headCount(l) ?? 0) >= 1000));
+  // the label must be a number or say People, in any script
+  for (const label of ['٣ People', '１２ People', '३ People', '٣', '１ People', '١٢٣ People']) {
+    setPage([], '', label); check(`test_roster_non_ascii_digits: "${label}" is others, never alone`, presence() === 'others');
+  }
+  for (const label of ['', '   ', 'Participants', 'Show roster', 'Personen']) {
+    setPage([], '', label); check(`test_roster_label_must_say_people: "${label}" is not alone (no tiles: unknown)`, unknown());
+  }
+  setPage([BOT], '', ''); check('test_roster_label_must_say_people: ... and falls back to the tiles, which say alone with only the bot', presence() === 'alone');
+  setPage([BOT, ANA], '', 'Participants'); check('... and others when a tile is there', presence() === 'others');
+  setPage([], '', 'people'); check('presence: "people" in lower case, with the Leave button, is still the no-number rule', presence() === 'alone: People button without a count');
   setPage([], '', 'People', false); check('presence: a People button off the in-call toolbar (no Leave button) falls back to the tiles: unknown', unknown());
   setPage([BOT], '', 'People', false); check('presence: ... and to the bot-only tile -> alone', presence() === 'alone');
   setPage([], 'Ana is waiting in the lobby', '1 People'); check('presence: a lobby banner beats the count', unknown());
@@ -299,12 +337,19 @@ void (async () => {
   /** The monitor over a page whose presence the test sets; heardAt is the last remote audio. */
   const NO_STREAMS = () => ({ connected: 0, observedAt: Date.now(), presentAt: undefined as number | undefined });
   const runMonitor = async (states: string[], stepMs: number, heardAt?: () => number | undefined,
-    streams: (() => { connected?: number; observedAt?: number; presentAt?: number } | undefined) = NO_STREAMS) => {
+    streams: (() => { connected?: number; observedAt?: number; presentAt?: number } | undefined) = NO_STREAMS,
+    counts: Array<number | null> = []) => {   // counts[i]: what the People button's number is while states[i] shows
     let cur = states[0];
-    const page = { evaluate: async () => { if (cur === 'error') throw new Error('closed'); return cur; } } as unknown as Page;
+    let count: number | null = null;
+    const page = { evaluate: async (fn: unknown) => {
+      if (fn === teamsHeadCount) return count;
+      if (cur === 'error') throw new Error('closed');
+      return cur;
+    } } as unknown as Page;
     let fired = false;
-    const stop = startTeamsEveryoneLeftMonitor(page, () => { fired = true; }, { aloneMs: 100, pollMs: 10, lastHeardAt: heardAt, remoteStreams: streams });
-    for (const s of states) { cur = s; await sleep(stepMs); }
+    const stop = startTeamsEveryoneLeftMonitor(page, () => { fired = true; },
+      { aloneMs: 100, afterCountMs: 400, pollMs: 10, lastHeardAt: heardAt, remoteStreams: streams });
+    for (const [i, s] of states.entries()) { cur = s; count = counts[i] ?? null; await sleep(stepMs); }
     stop();
     return fired;
   };
@@ -330,15 +375,42 @@ void (async () => {
   mon('test_remote_streams_veto: zero streams, none for longer than the window: leaves',
     await runMonitor(['others', 'alone'], 200, undefined, () => ({ connected: 0, observedAt: Date.now(), presentAt: Date.now() - 10_000 })));
   // Teams' one server-side mix track stays live in an empty call, so the streams can never say "nobody": the People
-  // button's head count is the verdict that skips that veto (the quiet window and the audio window still apply)
-  mon('test_head_count_alone_leaves_with_the_mix_track_still_live: the People button says alone, one stream "connected"',
-    await runMonitor(['others', 'alone: head count'], 200, undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() })));
-  mon('test_head_count_alone_still_needs_the_quiet: heard someone within the window, no leave',
-    !(await runMonitor(['others', 'alone: head count'], 150, () => Date.now() - 20, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
-  mon('test_head_count_alone_still_needs_someone_seen_first: only the bot from the start, no leave',
-    !(await runMonitor(['alone: head count'], 300, undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
-  mon('test_head_count_alone_still_needs_audio_reading: no audio reading (capture down), no leave',
-    !(await runMonitor(['others', 'alone: head count'], 200, () => undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
+  // button without a count is the verdict that skips that veto (the quiet window and the audio window still apply)
+  mon('test_no_count_alone_leaves_with_the_mix_track_still_live: the People button without a count, one stream "connected"',
+    await runMonitor(['others', 'alone: People button without a count'], 200, undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() })));
+  mon('test_no_count_alone_still_needs_the_quiet: heard someone within the window, no leave',
+    !(await runMonitor(['others', 'alone: People button without a count'], 150, () => Date.now() - 20, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
+  mon('test_no_count_alone_still_needs_someone_seen_first: only the bot from the start, no leave',
+    !(await runMonitor(['alone: People button without a count'], 300, undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
+  mon('test_no_count_alone_still_needs_audio_reading: no audio reading (capture down), no leave',
+    !(await runMonitor(['others', 'alone: People button without a count'], 200, () => undefined, () => ({ connected: 1, observedAt: Date.now(), presentAt: Date.now() }))));
+  // rooms may be opening: a call that had a count of 2 or more, then no number, waits longer before it may end
+  const NOCOUNT = 'alone: People button without a count';
+  mon('test_no_number_after_a_count_waits_longer: a count of 3, then no number for 200 ms (past the 100 ms window, short of the 400): no leave',
+    !(await runMonitor(['others', NOCOUNT], 200, undefined, undefined, [3, null])));
+  mon('test_no_number_after_a_count_waits_longer: ... and it still leaves once the longer window has passed',
+    await runMonitor(['others', NOCOUNT, NOCOUNT, NOCOUNT], 200, undefined, undefined, [3, null, null, null]));
+  mon('test_no_number_after_a_count_waits_longer: a shortened count ("1.2K") was many too',
+    !(await runMonitor(['others', NOCOUNT], 200, undefined, undefined, [1000, null])));
+  mon('a count that never reached 2 (a 1:1, "1 People") keeps the short window: leaves',
+    await runMonitor(['others', NOCOUNT], 200, undefined, undefined, [1, null]));
+  mon('no count ever read (others from the tiles): keeps the short window: leaves',
+    await runMonitor(['others', NOCOUNT], 200));
+  mon('the tiles saying alone are not slowed by a past count: leaves at the short window',
+    await runMonitor(['others', 'alone'], 200, undefined, undefined, [3, null]));
+  mon('the longer wait still needs the quiet: heard someone 100 ms ago, no leave even after it',
+    !(await runMonitor(['others', NOCOUNT, NOCOUNT, NOCOUNT], 200, () => Date.now() - 100, undefined, [3, null, null, null])));
+  mon('the people come back: the long wait starts over from the next no-number',
+    !(await runMonitor(['others', NOCOUNT, 'others', NOCOUNT], 150, undefined, undefined, [3, null, 3, null])));
+  mon('a count that cannot be read (page error on that evaluate) is not many', await (async () => {
+    let cur = 'others';
+    const page = { evaluate: async (fn: unknown) => { if (fn === teamsHeadCount) throw new Error('closed'); return cur; } } as unknown as Page;
+    let fired = false;
+    const stop = startTeamsEveryoneLeftMonitor(page, () => { fired = true; }, { aloneMs: 100, afterCountMs: 400, pollMs: 10, remoteStreams: NO_STREAMS });
+    await sleep(100); cur = NOCOUNT; await sleep(300); stop();
+    return fired;
+  })());
+  mon('the wait after a count is its own constant, one minute like the default', TEAMS_EVERYONE_LEFT_AFTER_COUNT_MS === 60_000);
   mon('monitor: the default window is one minute, its own constant', TEAMS_EVERYONE_LEFT_MS === 60_000);
   const W = 60_000;
   check('veto: nothing to read -> stay', remoteStreamsVeto(undefined, 1_000_000, W) !== null
@@ -352,6 +424,13 @@ void (async () => {
   console.log = origLog;
   check('log: "nobody else seen yet" only before someone was seen', lines.some((l) => l.includes('alone (nobody else seen yet)'))
     && lines.some((l) => l.includes('everyone-left: others')) && !lines.some((l) => l.includes('others (nobody else seen yet)')));
+  for (const rule of ['alone: People button without a count']) {
+    lines.length = 0;
+    console.log = (m: string) => { lines.push(String(m)); };
+    await runMonitor(['others', rule], 200);
+    console.log = origLog;
+    check(`log: the leave line says which rule fired (${rule})`, lines.some((l) => l.includes('Only the bot has been in the Teams meeting') && l.includes(`(${rule}), leaving`)));
+  }
 
   // ── 6.5g: the pop-up sweep ──────────────────────────────────────────────────────────────────────────
   type Dlg = { text: string; buttons: { name: string; stuck?: boolean }[] };
