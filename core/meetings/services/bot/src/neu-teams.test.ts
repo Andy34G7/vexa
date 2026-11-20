@@ -358,6 +358,14 @@ void (async () => {
   mon('test_one_minute_rule: others, then only the bot for the window, leaves', await runMonitor(['others', 'alone'], 200));
   mon('test_someone_else_never_joined: only the bot from the start, no leave', !(await runMonitor(['alone'], 300)));
   mon('monitor: unknown after others, no leave', !(await runMonitor(['others', 'unknown: x'], 200)));
+  {  // neu-meet patch (0025): tells the bot when someone else is in the call (its silence rule waits longer)
+    let cur = 'alone', seen = 0;
+    const page = { evaluate: async (fn: unknown) => (fn === teamsHeadCount ? null : cur) } as unknown as Page;
+    const stop = startTeamsEveryoneLeftMonitor(page, () => {}, { aloneMs: 100, pollMs: 10, remoteStreams: NO_STREAMS, onOthers: () => { seen++; } });
+    await sleep(50); const whileAlone = seen; cur = 'others'; await sleep(50); const withOthers = seen;
+    cur = 'unknown: lobby'; await sleep(50); stop();
+    mon('monitor: onOthers called only while others are in the call (not alone, not unknown)', whileAlone === 0 && withOthers > 0 && seen === withOthers);
+  }
   mon('monitor: page errors, no leave', !(await runMonitor(['others', 'error'], 200)));
   mon('monitor: someone rejoins mid-window, no leave', !(await runMonitor(['others', 'alone', 'others', 'alone'], 60)));
   mon('test_audio_veto: heard someone within the window, no leave', !(await runMonitor(['others', 'alone'], 150, () => Date.now() - 20)));

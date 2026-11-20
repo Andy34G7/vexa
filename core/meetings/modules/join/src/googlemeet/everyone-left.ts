@@ -70,7 +70,10 @@ export function meetTilesDebug(botName: string): string {
 export function startGoogleEveryoneLeftMonitor(
   page: Page,
   onEveryoneLeft: () => void | Promise<void>,
-  opts: { aloneMs?: number; pollMs?: number; lastHeardAt?: () => number | undefined; botName?: string } = {},
+  opts: {
+    aloneMs?: number; pollMs?: number; lastHeardAt?: () => number | undefined; botName?: string;
+    onOthers?: () => void;  // neu-meet patch: someone else's tile is on the page (the bot's silence rule waits longer)
+  } = {},
 ): () => void {
   const aloneMs = opts.aloneMs ?? EVERYONE_LEFT_MS;
   let seenOther = false;  // a bot that's early, before anyone joins, isn't "left alone" (Vexa's own rule covers that)
@@ -86,7 +89,11 @@ export function startGoogleEveryoneLeftMonitor(
     try { state = await page.evaluate(meetPresence, opts.botName ?? ""); } catch { /* page closing: don't know */ }
     busy = false;
     if (done) return;
-    if (state === "others") seenOther = true;  // before the log line, which would call this one "nobody else seen yet"
+    if (state === "others") {
+      seenOther = true;  // before the log line, which would call this one "nobody else seen yet"
+      // neu-meet patch: only "others"; "unknown" is common in real calls and would keep an empty call open longer
+      try { opts.onOthers?.(); } catch { /* never breaks the monitor */ }
+    }
     if (state !== last) log(`everyone-left: ${state}${seenOther ? "" : " (nobody else seen yet)"}`);
     last = state;
     if (state.startsWith("unknown") && Date.now() - dumpedAt > 60_000) {  // ponytail: diagnostic, drop once the DOM is known

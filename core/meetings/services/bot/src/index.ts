@@ -39,7 +39,7 @@ import { createSttFaultReporter } from './stt-faults.js';
 import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, type BrowserSession, type SpeakController } from './capture-bridge.js';
 import { consentMessage, dismissMeetPopups, logoBrowserArgs, postMeetChat } from './neu-consent.js';
 import { dismissTeamsPopups, keepTeamsCameraOn, postTeamsChat } from './neu-teams.js';
-import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
+import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs, resolvePatientSilenceMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
 import type {
   JoinDriver,
@@ -222,6 +222,11 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   const speakerStreamConfig = speakerStreamConfigFromEnv(env);
   const remoteAudioActivity = createRemoteAudioActivityTap();
   const aloneSilenceWindowMs = resolveAloneSilenceWindowMs(inv.automaticLeave?.everyoneLeftTimeout, env);
+  // neu-meet patch: a caller's own everyoneLeftTimeout is kept as given
+  const callerLeft = inv.automaticLeave?.everyoneLeftTimeout;
+  const patientMs = typeof callerLeft === 'number' && Number.isFinite(callerLeft) && callerLeft > 0
+    ? aloneSilenceWindowMs : resolvePatientSilenceMs(aloneSilenceWindowMs, env);
+  let othersOnScreenAt: number | undefined;  // neu-meet patch: set by the everyone-left monitors (join-driver)
   // #1192: the guard's one repair attempt, resolved late — the aloneness monitor is built before
   // the browser exists, and the restart needs the live page. Unset until the session launches
   // (and after a launch failure), in which case the guard just holds and keeps checking.
@@ -229,9 +234,12 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   const aloneness = createSilenceAlonenessSource({
     activity: remoteAudioActivity,
     windowMs: aloneSilenceWindowMs,
+    patientMs,
+    othersOnScreenAt: () => othersOnScreenAt,
     onCaptureFault: () => restartCapture?.(),
   });
-  console.log(`[bot] aloneness: silence adapter + deaf-capture guard enabled (window_ms=${aloneSilenceWindowMs})`);
+  console.log(`[bot] aloneness: silence adapter + deaf-capture guard enabled (window_ms=${aloneSilenceWindowMs},`
+    + ` patient_ms=${patientMs})`);
   if (speakerStreamConfig) console.log(`[bot] speaker-stream tuning enabled: ${JSON.stringify(speakerStreamConfig)}`);
 
   try {
@@ -239,7 +247,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     join = createBrowserJoinDriver(session.page, inv, Date.now, () => remoteAudioActivity.snapshot().lastRemoteAudioAt, () => {
       const s = remoteAudioActivity.snapshot();
       return { connected: s.streamsConnected, observedAt: s.streamsObservedAt, presentAt: s.streamsPresentAt };
-    });
+    }, () => { othersOnScreenAt = Date.now(); });  // neu-meet patch (0025)
     botPipeline = createBotPipeline(inv, transcript, {
       // When recording, tee every STT round-trip to <session>.stt.jsonl (the capture/STT/assembly bisect).
       transcribe: signalRecorder ? wrapTranscribeWithTap(createTranscribe(inv), signalRecorder.path) : undefined,
@@ -370,7 +378,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   // exit code on BOTH orphaned bots). Wire before run(); release the listeners after.
   const releaseSignals = installSignalHandlers({ stop: (reason) => orchestrator.stop(reason) });
   try {
-    const result = await orchestrator.run({ maxActiveMs: deriveMaxActiveMs(inv, aloneSilenceWindowMs, env) });
+    const result = await orchestrator.run({ maxActiveMs: deriveMaxActiveMs(inv, Math.max(aloneSilenceWindowMs, patientMs), env) });
     return result.exitCode;
   } finally {
     releaseSignals();

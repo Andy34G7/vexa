@@ -2,6 +2,15 @@
 import type { AlonenessSource } from './ports.js';
 
 export const DEFAULT_ALONE_SILENCE_WINDOW_MS = 10 * 60 * 1000;
+/** neu-meet patch: the silence window while someone may still be coming or is there but quiet. A signed-in bot gets
+ *  straight in, a couple of minutes before the start, so the 10-minute window left as `left_alone` 8 minutes after
+ *  the start, before people arrived (seen live: an earlier call overran, people said hello and went back to it, and
+ *  the bot left as they came). It waits this long instead (BOT_PATIENT_SILENCE_MS overrides) while nobody else has
+ *  been heard yet, or while the meeting's tiles show someone else (PRESENCE_FRESH_MS). Not used when the
+ *  caller set automaticLeave.everyoneLeftTimeout (index.ts). Zoom and Jitsi have no tile reading: only the first part. */
+export const DEFAULT_PATIENT_SILENCE_MS = 20 * 60 * 1000;
+/** How long a tile reading of "someone else is here" counts (the everyone-left monitors read the page every 5 s). */
+export const PRESENCE_FRESH_MS = 30_000;
 export const DEFAULT_ALONENESS_POLL_MS = 1_500;
 /** Presence floor for a DELIVERED remote frame — deliberately 0 (arrival is the signal).
  *
@@ -33,6 +42,8 @@ export interface RemoteAudioActivitySnapshot {
   /** Last DELIVERED remote frame, whatever its energy — the capture chain's liveness, as opposed to
    *  `lastRemoteAudioAt` which is presence. A zero-energy frame moves this and not that. */
   lastRemoteFrameAt?: number;
+  /** neu-meet patch: someone other than the bot has been heard in this call (survives a capture restart). */
+  heardRemote?: boolean;
   /** Delivered remote frames since capture became ready (0 with a live stream => deaf, not silent). */
   framesDelivered?: number;
   /** Remote streams the page reported as CURRENTLY connected and carrying data. `undefined` means
@@ -102,7 +113,7 @@ export function createRemoteAudioActivityTap(options: {
       state = { ...state, lastRemoteFrameAt: now(), framesDelivered: (state.framesDelivered ?? 0) + 1 };
       // Digital silence (or a nonsense reading) is not presence; every other delivered frame is.
       if (energy <= 0 || energy < energyFloor) return;
-      state = { ...state, lastRemoteAudioAt: now() };
+      state = { ...state, lastRemoteAudioAt: now(), heardRemote: true };
     },
     unavailable(): void {
       // What the PAGE said about the room is not invalidated by our capture dying, so the presence
@@ -113,6 +124,7 @@ export function createRemoteAudioActivityTap(options: {
         streamsConnected: state.streamsConnected,
         streamsObservedAt: state.streamsObservedAt,
         streamsPresentAt: state.streamsPresentAt,
+        heardRemote: state.heardRemote,  // a fact about the room, like the stream reports
       };
     },
     observeStreamPresence(count: number): void {
@@ -220,9 +232,31 @@ export function resolveAloneSilenceWindowMs(
   return DEFAULT_ALONE_SILENCE_WINDOW_MS;
 }
 
+/** neu-meet patch: the patient window (DEFAULT_PATIENT_SILENCE_MS, or BOT_PATIENT_SILENCE_MS), never shorter than
+ *  the normal silence window. */
+export function resolvePatientSilenceMs(
+  windowMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = (message) => console.warn(`[bot] ${message}`),
+): number {
+  let value = DEFAULT_PATIENT_SILENCE_MS;
+  const raw = env.BOT_PATIENT_SILENCE_MS;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) value = parsed;
+    else warn(`BOT_PATIENT_SILENCE_MS=${JSON.stringify(raw)} is invalid; using the 20-minute default`);
+  }
+  return Math.max(value, windowMs);
+}
+
 export function createSilenceAlonenessSource(options: {
   activity: RemoteAudioActivitySource;
   windowMs: number;
+  /** neu-meet patch: the window while nobody else has been heard yet, or the tiles show someone else
+   *  (resolvePatientSilenceMs); unset = windowMs. */
+  patientMs?: number;
+  /** neu-meet patch: when the meeting's tiles last showed someone other than the bot. */
+  othersOnScreenAt?: () => number | undefined;
   adapters?: readonly AlonenessAdapter[];
   now?: () => number;
   pollMs?: number;
@@ -289,9 +323,16 @@ export function createSilenceAlonenessSource(options: {
         }
         captureFaultSince = null;
         captureFaultLoggedAt = null;
+        // neu-meet patch: nobody heard yet (the bot got in early), or someone on screen but quiet: the silence must
+        // also last the patient window. After the adapters, so a deaf capture is still found (and repaired) at windowMs.
+        const seen = options.othersOnScreenAt?.();
+        const onScreen = seen !== undefined && at - seen < PRESENCE_FRESH_MS;
+        const windowMs = !snapshot.heardRemote || onScreen ? Math.max(options.windowMs, options.patientMs ?? 0) : options.windowMs;
+        if (snapshot.lastRemoteAudioAt !== undefined && at - snapshot.lastRemoteAudioAt < windowMs) return;
         fired = true;
         stop();
-        log(`aloneness: silence verdict (last_remote_audio_at=${snapshot.lastRemoteAudioAt}, window_ms=${options.windowMs})`);
+        log(`aloneness: silence verdict (last_remote_audio_at=${snapshot.lastRemoteAudioAt}, window_ms=${windowMs},`
+          + ` heard_anyone=${!!snapshot.heardRemote}, others_on_screen=${onScreen})`);
         callback();
       };
 

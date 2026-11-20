@@ -97,6 +97,7 @@ export function createBrowserJoinDriver(
   page: Page, inv: Invocation, now: () => number = Date.now,
   lastRemoteAudioAt?: () => number | undefined,  // neu-meet patch: the leave-when-everyone-left audio veto
   remoteStreams?: () => RemoteStreamsReading | undefined,  // neu-meet patch: Teams' leave-when-everyone-left stream veto
+  onOthers?: () => void,  // neu-meet patch: the tiles show someone else (the silence rule waits longer, aloneness.ts)
 ): JoinDriver {
   const platform = joinPlatform(inv.platform);
   // The deadline the CONTROL PLANE issued for this run. A lobby wait is only an "expiry" relative
@@ -171,8 +172,8 @@ export function createBrowserJoinDriver(
     onEveryoneLeft(cb) {
       // always its own EVERYONE_LEFT_MS: automaticLeave.everyoneLeftTimeout is the silence rule's window (index.ts),
       // so tuning one would move the other
-      if (platform === 'google_meet') return startGoogleEveryoneLeftMonitor(page, cb, { lastHeardAt: lastRemoteAudioAt, botName: inv.botName });
-      if (platform === 'teams') return startTeamsEveryoneLeftMonitor(page, cb, { lastHeardAt: lastRemoteAudioAt, botName: inv.botName, remoteStreams });
+      if (platform === 'google_meet') return startGoogleEveryoneLeftMonitor(page, cb, { lastHeardAt: lastRemoteAudioAt, botName: inv.botName, onOthers });
+      if (platform === 'teams') return startTeamsEveryoneLeftMonitor(page, cb, { lastHeardAt: lastRemoteAudioAt, botName: inv.botName, remoteStreams, onOthers });
       return () => {};
     },
     async leave(reason) {

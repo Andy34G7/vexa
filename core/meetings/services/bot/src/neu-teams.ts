@@ -300,6 +300,7 @@ export function startTeamsEveryoneLeftMonitor(
   opts: {
     aloneMs?: number; afterCountMs?: number; pollMs?: number; lastHeardAt?: () => number | undefined; botName?: string;
     remoteStreams?: () => RemoteStreamsReading | undefined;
+    onOthers?: () => void;  // someone else is in the call (aloneness.ts waits longer on silence)
   } = {},
 ): () => void {
   const aloneMs = opts.aloneMs ?? TEAMS_EVERYONE_LEFT_MS;
@@ -322,6 +323,7 @@ export function startTeamsEveryoneLeftMonitor(
       const why = remoteStreamsVeto(opts.remoteStreams?.(), Date.now(), aloneMs);
       if (why) state = `unknown: ${why}`;
     }
+    if (state === 'others') { try { opts.onOthers?.(); } catch { /* never breaks the monitor */ } }
     if (state === 'others') {
       seenOther = true;  // before the log line, which would call this one "nobody else seen yet"
       try { const n = await page.evaluate(teamsHeadCount); if (n !== null && n >= 2) manyBefore = true; } catch { /* page closing */ }
