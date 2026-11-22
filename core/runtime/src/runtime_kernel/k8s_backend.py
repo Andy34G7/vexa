@@ -35,6 +35,10 @@ GPU_RESOURCE = "nvidia.com/gpu"
 # the runtime itself is allowed to run.
 TOLERATIONS_ENV = "RUNTIME_K8S_TOLERATIONS"      # JSON array of toleration objects
 NODE_SELECTOR_ENV = "RUNTIME_K8S_NODE_SELECTOR"  # JSON object of node-label selectors
+# neu-meet: a k8s quantity (e.g. "2Gi") for a memory-backed /dev/shm on every spawned Pod. The bot's Chromium runs
+# without --disable-dev-shm-usage, and a bare Pod otherwise gets the kubelet's 64 MiB (the Docker backend's
+# DOCKER_SHM_SIZE equivalent). Unset ⇒ no volume, the Pod is unchanged.
+SHM_SIZE_ENV = "RUNTIME_K8S_SHM_SIZE"
 
 
 def _scheduling_json(env: dict[str, str], key: str, expected: type) -> Optional[object]:
@@ -62,7 +66,7 @@ def _runtime_scheduling_env() -> dict[str, str]:
     Deployment). Overlaid onto the per-workload spawn env for ``pod_overrides`` — spec.env cannot
     carry these: it is built per-workload by different producers (meeting-api for a bot, agent-api for
     an agent worker), whereas the scheduling constraints are a property of the runtime/backend."""
-    return {k: os.environ[k] for k in (TOLERATIONS_ENV, NODE_SELECTOR_ENV) if os.environ.get(k)}
+    return {k: os.environ[k] for k in (TOLERATIONS_ENV, NODE_SELECTOR_ENV, SHM_SIZE_ENV) if os.environ.get(k)}
 
 
 def _kubectl(*args: str, check: bool = True, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
@@ -102,6 +106,10 @@ def pod_overrides(env: dict[str, str], *, container_name: str) -> Optional[dict]
     volumes, volume_mounts = k8s_volume_mounts(env, pvc_name=pvc or "", store_target=root or "")
     tolerations = _scheduling_json(env, TOLERATIONS_ENV, list)
     node_selector = _scheduling_json(env, NODE_SELECTOR_ENV, dict)
+    shm_size = (env.get(SHM_SIZE_ENV) or "").strip()
+    if shm_size:
+        volumes = [*volumes, {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": shm_size}}]
+        volume_mounts = [*volume_mounts, {"name": "dshm", "mountPath": "/dev/shm"}]
     if not volumes and not tolerations and not node_selector:
         return None
     # ``containers`` is emitted ONLY when volumeMounts force it (the workspace-store seam);
