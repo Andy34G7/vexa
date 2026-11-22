@@ -127,6 +127,13 @@ RUN export DEBIAN_FRONTEND=noninteractive \
     && rm -rf /var/lib/apt/lists/* \
     && aws --version
 
+# neu-meet: the session store's bucket can be Google Cloud Storage through its S3-interoperability endpoint. aws-cli
+# 2.23+ adds CRC32 checksum headers to every upload by default, which GCS rejects with SignatureDoesNotMatch (downloads
+# are unaffected), so a bot restored its signed-in profile but could never write it back. Send checksums only where the
+# API requires them; AWS S3 itself works the same either way.
+ENV AWS_REQUEST_CHECKSUM_CALCULATION=when_required \
+    AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     DISPLAY=:99 \
     NODE_ENV=production
