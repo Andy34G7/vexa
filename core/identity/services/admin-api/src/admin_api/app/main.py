@@ -26,12 +26,12 @@ from typing import Any, Dict, List, Optional
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, Security, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, field_serializer, model_validator
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..schema.models import APIToken, PlatformSetting, User
+from ..schema.models import APIToken, Meeting, MeetingSession, PlatformSetting, Transcription, User
 from ..token_scope import VALID_SCOPES, generate_prefixed_token
 from .db import get_db
 from . import events as events_mod
@@ -626,6 +626,26 @@ def create_app() -> FastAPI:
         if not tok:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Token not found")
         await db.delete(tok)
+        await db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    # --- DELETE /admin/users/{user_id} → the user and everything of theirs in Postgres: tokens, meetings with
+    # their transcriptions and sessions. Recording objects are not reached from here (no storage in this service):
+    # the caller deletes them first, through the user's own key (meeting-api's DELETE /recordings/{id}). ---
+    @app.delete("/admin/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT,
+                dependencies=[Depends(verify_admin_token)])
+    async def delete_user(user_id: int, db: AsyncSession = Depends(get_db)):
+        user = (
+            await db.execute(select(User).where(User.id == user_id).with_for_update())
+        ).scalar_one_or_none()
+        if not user:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="User not found")
+        meeting_ids = select(Meeting.id).where(Meeting.user_id == user_id)
+        await db.execute(delete(Transcription).where(Transcription.meeting_id.in_(meeting_ids)))
+        await db.execute(delete(MeetingSession).where(MeetingSession.meeting_id.in_(meeting_ids)))
+        await db.execute(delete(Meeting).where(Meeting.user_id == user_id))
+        await db.execute(delete(APIToken).where(APIToken.user_id == user_id))
+        await db.delete(user)
         await db.commit()
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
