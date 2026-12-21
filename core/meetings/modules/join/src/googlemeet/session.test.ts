@@ -22,7 +22,7 @@
  * Run: npx tsx src/googlemeet/session.test.ts
  */
 
-import { joinGoogleMeeting, isGoogleSignedOutLobby, guestFallback } from './join';
+import { joinGoogleMeeting, isGoogleSignedOutLobby, isGoogleSignInUrl, guestFallback } from './join';
 import { googleAuthJoinCtaSelectors, googleSignedOutLobbyProbeSelectors, googleCantJoinSelectors, googleNameInputSelectors, googleJoinButtonSelectors } from './selectors';
 import { AdmissionError } from '../shared/admission';
 
@@ -154,6 +154,68 @@ function check(name: string, ok: boolean, detail = '') {
       `err ${err} clicks: ${page.clicks}`);
     guestFallback.joined = false;
   }
+
+  // neu-meet patch: Google challenged the stored session and sent the bot to accounts.google.com, whose buttons the
+  // structural CTA selector matches. The bot drops its copy of the session, goes back to the call, joins as a guest.
+  {
+    const SIGN_IN = 'https://accounts.google.com/v3/signin/confirmidentifier?continue=https://meet.google.com/abc-defg-hij';
+    const LOBBY = 'https://meet.google.com/abc-defg-hij?hl=en';
+    // what each page shows: Google's sign-in page only a button the structural CTA selector matches; the guest lobby
+    // the name input and the guest's join button
+    const onSignIn = [...CTA_STRUCTURAL];
+    const onLobby = [googleNameInputSelectors[1], googleJoinButtonSelectors[0]];
+    // `land` says where each visit ends up (Google redirects the first one, or every one)
+    const challenged = (land: (visit: number) => string) => {
+      const visible: string[] = [];
+      const page = mockPage(visible);
+      let url = '';
+      const gotos: string[] = [];
+      const show = (u: string) => { url = u; visible.splice(0, visible.length, ...(u.startsWith('https://accounts.google.com') ? onSignIn : onLobby)); };
+      page.url = () => url;
+      page.goto = async (u: string) => { gotos.push(u); show(land(gotos.length)); };
+      return { page, gotos, show };
+    };
+    const asGuestRows = (label: string, page: any, gotos: string[], err: unknown) => {
+      check(`${label} → joins as a guest (no error)`, err === null, String(err));
+      check('…no button on the sign-in page clicked', !page.clicks.includes(CTA_STRUCTURAL[0]), `clicks: ${page.clicks}`);
+      check('…its copy of the session dropped, back to the call', page.cookiesCleared === 1 && gotos.length === 2
+        && gotos[1].startsWith('https://meet.google.com/abc-defg-hij'), `gotos: ${gotos}`);
+      check('…name typed, asked to join by the guest button', page.fills[0] === 'Vexa Bot'
+        && page.clicks.length === 1 && page.clicks[0] === googleJoinButtonSelectors[0], `fills: ${page.fills} clicks: ${page.clicks}`);
+      check('…and on record, so the session is not saved back', guestFallback.joined === true);
+      guestFallback.joined = false;
+    };
+
+    let t = challenged((visit) => (visit === 1 ? SIGN_IN : LOBBY));
+    asGuestRows('sent to Google sign-in', t.page, t.gotos, await join(t.page).then(() => null, (e: unknown) => e));
+
+    // the redirect comes after the lobby wait (the lobby showed first, the sign-in page by the time the CTA is found)
+    t = challenged(() => LOBBY);
+    const screenshot = t.page.screenshot;
+    t.page.screenshot = async (o: any) => { if (String(o?.path).includes('auth-lobby') && t.gotos.length === 1) t.show(SIGN_IN); return screenshot(o); };
+    asGuestRows('sent to Google sign-in after the lobby wait', t.page, t.gotos, await join(t.page).then(() => null, (e: unknown) => e));
+
+    // sent to sign in again even with the session dropped: the join fails, Google's form is left alone
+    t = challenged(() => SIGN_IN);
+    let err = await join(t.page).then(() => null, (e: unknown) => e);
+    check('sent to sign in again with no session → AdmissionError(join_failure)', err instanceof AdmissionError
+      && err.outcome === 'join_failure', String(err));
+    check('…nothing clicked or typed on the sign-in page', t.page.clicks.length === 0 && t.page.fills.length === 0,
+      `fills: ${t.page.fills} clicks: ${t.page.clicks}`);
+    check('…and on record, so the session is not saved back', guestFallback.joined === true);
+    guestFallback.joined = false;
+
+    // the way back to the call fails: still on record, so the cleared copy is not saved back
+    t = challenged((visit) => (visit === 1 ? SIGN_IN : LOBBY));
+    t.page.goto = async (u: string) => { t.gotos.push(u); if (t.gotos.length === 1) t.show(SIGN_IN); else throw new Error('net::ERR_ABORTED'); };
+    err = await join(t.page).then(() => null, (e: unknown) => e);
+    check('navigation back to the call fails → the join fails, and the session is not saved back',
+      err !== null && guestFallback.joined === true, String(err));
+    guestFallback.joined = false;
+  }
+  check('isGoogleSignInUrl: sign-in page yes, Meet lobby and junk no',
+    isGoogleSignInUrl('https://accounts.google.com/v3/signin/confirmidentifier?x=1')
+    && !isGoogleSignInUrl('https://meet.google.com/abc-defg-hij') && !isGoogleSignInUrl('not a url'));
 
   console.log('\n=== #757 — detection is structural: non-English lobby fixtures ===');
   console.log(`  (structural CTA selectors: ${CTA_STRUCTURAL.length}, structural probe selectors: ${PROBE_STRUCTURAL.length})`);

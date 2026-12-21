@@ -48,6 +48,15 @@ export async function isGoogleSignedOutLobby(page: Page): Promise<boolean> {
   return false;
 }
 
+/** neu-meet patch: Google's sign-in pages (a challenged or lapsed session is sent there instead of the lobby). */
+export function isGoogleSignInUrl(url: string): boolean {
+  try {
+    return new URL(url).hostname === "accounts.google.com";
+  } catch {
+    return false;
+  }
+}
+
 // Google Meet now blocks browser-synthetic input (Playwright/CDP clicks have
 // isTrusted=false and no real pointer movement). "humanized" mode routes join
 // interactions through real OS-level XTEST input along recorded-style mouse
@@ -409,6 +418,32 @@ export async function joinGoogleMeeting(
   // deployment shares, means no bot in any call until someone runs `make login` again. A guest that has to knock
   // still records the call. Also as a guest: a second bot in a call the account is already in (below).
   let asGuest = !botConfig.authenticated;
+  // neu-meet patch: Google challenged the stored session ("confirm it's you", seen live from 2026-12-07 on every prod
+  // bot): Meet sends the bot to accounts.google.com instead of the lobby. That page has no name input, so the
+  // signed-out probe misses it, and the structural CTA selector matched one of its buttons: the bot clicked it as
+  // "Join" and polled a sign-in page for admission until the lobby budget ran out. Checked after the lobby wait and
+  // again before the CTA is clicked (the redirect can come late): the bot goes back to the call without this copy of
+  // the session (the profile dir is this bot's alone) and joins as a guest. Sent to sign in again with no session at
+  // all, it fails the join rather than fill in Google's form.
+  // TODO(neu-meet): a better way to deal with unexpected states. This handles one page we now know; the next unknown
+  // page (another Google interstitial, a consent wall) again gets polled for admission for 15 minutes in silence. Its
+  // unknown_blocking_state escalation is refused while the bot is still `joining` (lifecycle.v1 allows needs_help
+  // only after awaiting_admission), so the meeting shows "Joining" and nobody is told. Wanted: needs_help reachable
+  // from joining (or fail fast), a bot that never reached the lobby treated as stuck, and an alert on it.
+  const leaveSignInPage = async (): Promise<boolean> => {
+    if (!isGoogleSignInUrl(page.url())) return false;
+    // on record first: a bot that fails from here on must not write this copy of the session back
+    guestFallback.joined = true;
+    asGuest = true;
+    await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-auth-challenged.png', fullPage: true });
+    log(`⚠️ SIGNED OUT: Google wants the stored session to sign in again (${page.url().split("?")[0]}). Joining as a guest. Sign the bot account in again (RUNBOOK "Bot sign-in") to restore signed-in joins.`);
+    await page.context().clearCookies();
+    await page.goto(navUrl, { waitUntil: "domcontentloaded" });
+    if (isGoogleSignInUrl(page.url())) {
+      throw new AdmissionError("join_failure", `Google sent the bot to sign in again with no session: ${page.url().split("?")[0]}`);
+    }
+    return true;
+  };
   if (!asGuest) {
     // Authenticated flow: browser is logged into Google, skip name input
     log("Authenticated mode: skipping name input (using Google account identity)");
@@ -416,6 +451,10 @@ export async function joinGoogleMeeting(
     // Wait for the lobby to fully load (SPA needs time after domcontentloaded)
     log("Waiting for lobby to load...");
     await page.waitForTimeout(5000);
+
+    await leaveSignInPage();
+  }
+  if (!asGuest) {
 
     // Diagnostic screenshot to see what the lobby shows
     await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-auth-lobby.png', fullPage: true });
@@ -459,7 +498,9 @@ export async function joinGoogleMeeting(
     // merely not pre-admitted shows no name input and proceeds to knock.
     // neu-meet patch: the guest flow below takes over, loudly, where upstream throws. It finds the mic and camera
     // already set (its selectors only match a device that is still on), and the CTA above is not clicked.
-    if (await isGoogleSignedOutLobby(page)) {
+    if (await leaveSignInPage()) {
+      // the guest flow below joins; the CTA above was on Google's sign-in page and is not clicked
+    } else if (await isGoogleSignedOutLobby(page)) {
       await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-auth-signed-out.png', fullPage: true });
       log("📸 Screenshot: authenticated mode but browser profile is signed out (guest lobby).");
       log("⚠️ SIGNED OUT: the stored Google session no longer signs in. Joining as a guest. Run `make login` again to restore signed-in joins.");
