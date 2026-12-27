@@ -6,12 +6,15 @@
  */
 
 import { checkForGoogleRemoval } from './removal';
-import { googleRemovalIndicators } from './selectors';
+import { googleCallControlsSelector, googleCallOverIndicators, googleRemovalIndicators } from './selectors';
 
 function mockPage(url: string, visible: string[] = []): any {
   return {
     url: () => url,
-    locator: (sel: string) => ({ first: () => ({ isVisible: async () => visible.includes(sel) }) }),
+    locator: (sel: string) => ({
+      first: () => ({ isVisible: async () => visible.includes(sel) }),
+      count: async () => (visible.includes(sel) ? 1 : 0),
+    }),
   };
 }
 
@@ -28,8 +31,14 @@ const check = (name: string, cond: boolean) => {
   check('about:blank (no host): not removed', !(await checkForGoogleRemoval(mockPage('about:blank'))));
   check('"Call ended" screen: removed',
     await checkForGoogleRemoval(mockPage('https://meet.google.com/abc-defg-hij', ['text="Call ended"'])));
+  const meet = 'https://meet.google.com/abc-defg-hij';
+  for (const screen of googleCallOverIndicators) {
+    check(`${screen}: removed`, await checkForGoogleRemoval(mockPage(meet, [screen])));
+    check('  …typed in the chat during the call: not removed',
+      !(await checkForGoogleRemoval(mockPage(meet, [screen, googleCallControlsSelector]))));
+  }
   check('only exact texts, no substring text= forms',
-    googleRemovalIndicators.every((s) => !s.startsWith('text=') || s.startsWith('text="')));
+    [...googleRemovalIndicators, ...googleCallOverIndicators].every((s) => !s.startsWith('text=') || s.startsWith('text="')));
   check('no generic alert catch-alls', !googleRemovalIndicators.some((s) => s.includes('role="alert')));
   check('a network blip ("Reconnecting") is not the end', !googleRemovalIndicators.some((s) => /reconnecting/i.test(s)));
   if (failed) { console.error(`\n${failed} check(s) failed`); process.exit(1); }

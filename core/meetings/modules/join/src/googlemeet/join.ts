@@ -3,7 +3,7 @@ import { log, randomDelay, callJoiningCallback } from "../_host";
 import { BotConfig } from "../_host";
 import {
   googleNameInputSelectors,
-  googleCantJoinSelectors,
+  googleContinueAsGuestSelectors,
   googleJoinButtonSelectors,
   googleMicrophoneButtonSelectors,
   googleCameraButtonSelectors,
@@ -27,20 +27,22 @@ export class AuthSessionError extends AdmissionError {
   }
 }
 
-/** neu-meet patch: set when an authenticated bot joined as a guest after all (below): its session was signed out, or
- *  the account was already in the call and it dropped its own copy of the session. Whoever saves the session
- *  afterwards must not: this copy is not a signed-in one. One bot per process. */
+/** neu-meet patch: set when an authenticated bot joined as a guest after all: its session was signed out, the account
+ *  was already in the call and it dropped its own copy of the session (below), or Meet kept refusing the account
+ *  (index.ts). Every later knock is a guest's too. Whoever saves the session afterwards must not: this copy is not a
+ *  signed-in one. One bot per process. */
 export const guestFallback = { joined: false };
 
 /**
  * Signed-out guard probe (authenticated mode): a guest lobby renders a name
- * input; a signed-in lobby never does, in any locale. Structural
+ * input; a signed-in lobby never does, in any locale (neu-meet patch: or,
+ * before it, the "Continue as guest" step). Structural
  * (jsname/attribute) selectors carry the detection so it cannot fail open on a
  * non-English lobby. A probe error on one selector never breaks the guard —
  * the remaining selectors still get their chance.
  */
 export async function isGoogleSignedOutLobby(page: Page): Promise<boolean> {
-  for (const sel of googleSignedOutLobbyProbeSelectors) {
+  for (const sel of [...googleSignedOutLobbyProbeSelectors, ...googleContinueAsGuestSelectors]) {
     try {
       if (await page.locator(sel).first().isVisible()) return true;
     } catch { /* try the next probe selector */ }
@@ -342,6 +344,8 @@ export async function joinGoogleMeeting(
   watchGoogleJoinRefusal(page);
   const refused = (stage: string) => () => throwIfGoogleJoinRefused(page, stage);
   const navUrl = withPinnedMeetLocale(meetingUrl, resolveBotUiLocale());
+  // neu-meet patch: knocking again as a guest, so without this bot's copy of the session
+  if (guestFallback.joined) await page.context().clearCookies();
   await page.goto(navUrl, { waitUntil: "domcontentloaded" });
   await page.bringToFront();
 
@@ -417,7 +421,7 @@ export async function joinGoogleMeeting(
   // (AuthSessionError, permanent) on a signed-out profile, so one lapsed or revoked session, which every bot of the
   // deployment shares, means no bot in any call until someone runs `make login` again. A guest that has to knock
   // still records the call. Also as a guest: a second bot in a call the account is already in (below).
-  let asGuest = !botConfig.authenticated;
+  let asGuest = !botConfig.authenticated || guestFallback.joined;
   // neu-meet patch: Google challenged the stored session ("confirm it's you", seen live from 2026-12-07 on every prod
   // bot): Meet sends the bot to accounts.google.com instead of the lobby. That page has no name input, so the
   // signed-out probe misses it, and the structural CTA selector matched one of its buttons: the bot clicked it as
@@ -486,7 +490,9 @@ export async function joinGoogleMeeting(
     // selector list + observed locale) if no CTA appears.
     const { handle: ctaHandle, selector: ctaSelector } = await waitForLobbyCta(
       page,
-      googleAuthJoinCtaSelectors,
+      // neu-meet patch: "Continue as guest" ends the wait too (no join button comes after it), ahead of the structural
+      // selector, which would take it for the join button. The signed-out guard below then sees it.
+      [...googleContinueAsGuestSelectors, ...googleAuthJoinCtaSelectors],
       30000,
       "authenticated join CTA",
       refused("lobby, authenticated join CTA")
@@ -531,17 +537,33 @@ export async function joinGoogleMeeting(
     // Anonymous flow: enter bot name and ask to join
     log("Attempting to find name input field...");
 
+    // neu-meet patch: press "Continue as guest" when Meet asks that first, once per knock. A press that fails leaves
+    // the wait to end as it always did, naming the missing name field.
+    let pressedGuestStep = false;
+    const passGuestStep = async (): Promise<void> => {
+      if (pressedGuestStep) return;
+      const step = await firstVisibleSelector(page, googleContinueAsGuestSelectors);
+      if (!step) return;
+      pressedGuestStep = true;
+      try {
+        await clickHandle(step.handle, "continue_as_guest");
+        log(`Pressed "Continue as guest" (via ${step.selector}).`);
+      } catch (e) {
+        log(`Pressing "Continue as guest" failed (${e}); still waiting for the name field.`);
+      }
+    };
+    const refusedAtName = refused("lobby, name input");
     const { handle: nameHandle, selector: nameFieldSelector } = await waitForAnySelector(
       page,
-      [...googleCantJoinSelectors, ...googleNameInputSelectors],  // neu-meet patch: a refusal ends the wait too
+      googleNameInputSelectors,
       120000,
       "name input",
-      refused("lobby, name input")
+      async () => { await refusedAtName(); await passGuestStep(); }
     );
-    // neu-meet patch: Meet refused the guest (its "can't join" page, or the home page it moves on to, which has no
-    // meeting code in its URL): fail now with that reason, not 60 s later as "join button not found"
+    // neu-meet patch: Meet moved the guest on to its home page (no meeting code in the URL; its meeting-code box passes
+    // for the name field): fail now with that reason, not 60 s later as "join button not found"
     const code = navUrl.match(/\b[a-z]{3}-[a-z]{4}-[a-z]{3}\b/)?.[0];
-    if (googleCantJoinSelectors.includes(nameFieldSelector) || (code && !page.url().includes(code))) {
+    if (code && !page.url().includes(code)) {
       throw new AdmissionError("join_failure", `Meet refused the join (can't join this video call): ${page.url()}`);
     }
     log("Name input field found.");

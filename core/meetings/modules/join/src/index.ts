@@ -7,9 +7,12 @@
  * meeting-api callbacks all live OUTSIDE this boundary.
  */
 import type { Page } from "playwright";
-import { joinGoogleMeeting } from "./googlemeet/join";
+import { joinGoogleMeeting, guestFallback } from "./googlemeet/join";
 import { waitForGoogleMeetingAdmission, checkForGoogleAdmissionSilent } from "./googlemeet/admission";
-import { knockUntilGoogleAccepts } from "./googlemeet/refusal";
+import {
+  knockUntilGoogleAccepts, GoogleJoinRefusedError,
+  GOOGLE_JOIN_MAX_KNOCKS, GOOGLE_SIGNED_IN_KNOCKS, GOOGLE_SIGNED_IN_MAX_KNOCKS,
+} from "./googlemeet/refusal";
 import { prepareForRecording, leaveGoogleMeet } from "./googlemeet/leave";
 import { startGoogleRemovalMonitor } from "./googlemeet/removal";
 import { startGoogleEveryoneLeftMonitor } from "./googlemeet/everyone-left";
@@ -27,7 +30,7 @@ import { waitForJitsiMeetingAdmission, checkForJitsiAdmissionSilent } from "./ji
 import { leaveJitsiMeeting } from "./jitsi/leave";
 import { startJitsiRemovalMonitor } from "./jitsi/removal";
 import { startDebugView } from "./shared/escalation";
-import { setHooks, type BotConfig, type Hooks, type JoinState } from "./_host";
+import { log, setHooks, meetingReached, type BotConfig, type Hooks, type JoinState } from "./_host";
 import { JOIN_BROWSER_ARGS, getJoinBrowserArgs } from "./browser-args";
 
 export type { BotConfig, Hooks, JoinState };
@@ -129,10 +132,21 @@ export async function joinMeeting(page: Page, opts: JoinOptions): Promise<JoinRe
   } else if (platform === "google_meet") {
     // Meet can refuse a knock outright ("You can't join this video call"); that refusal is
     // flaky, so knock again within the same lobby budget (googlemeet/refusal.ts).
+    let signedInRefusals = 0;
     admitted = await knockUntilGoogleAccepts(page, botConfig.automaticLeave!.waitingRoomTimeout!, async (remainingMs) => {
-      await joinGoogleMeeting(page, opts.meetingUrl, botConfig.botName!, botConfig);
-      return waitForGoogleMeetingAdmission(page, remainingMs, botConfig);
-    });
+      try {
+        await joinGoogleMeeting(page, opts.meetingUrl, botConfig.botName!, botConfig);
+        return await waitForGoogleMeetingAdmission(page, remainingMs, botConfig);
+      } catch (e) {
+        // neu-meet patch: Meet can refuse the account every time where it lets a guest ask, so the last knocks are a guest's
+        if (e instanceof GoogleJoinRefusedError && botConfig.authenticated && !guestFallback.joined
+            && ++signedInRefusals === GOOGLE_SIGNED_IN_KNOCKS) {
+          log(`⚠️ Google Meet refused the signed-in account ${signedInRefusals} times (${e.evidence}): joining as a guest.`);
+          guestFallback.joined = true;
+        }
+        throw e;
+      }
+    }, Date.now, botConfig.authenticated ? GOOGLE_SIGNED_IN_MAX_KNOCKS : GOOGLE_JOIN_MAX_KNOCKS);
   } else {
     // Explicit refusal, never a fallthrough: an unknown platform used to silently run the GOOGLE
     // MEET join flow against whatever URL it was handed — the wrong flow on the wrong site, failing
@@ -142,6 +156,7 @@ export async function joinMeeting(page: Page, opts: JoinOptions): Promise<JoinRe
     );
   }
 
+  if (admitted) meetingReached.yes = true;
   return { admitted: !!admitted, state: admitted ? "admitted" : "awaiting_admission" };
 }
 
@@ -160,6 +175,7 @@ export { GoogleJoinRefusedError, GOOGLE_JOIN_REFUSED, GOOGLE_JOIN_MAX_KNOCKS } f
 export { TeamsJoinRefusedError, TEAMS_JOIN_REFUSED, TEAMS_JOIN_MAX_KNOCKS } from "./msteams/refusal";
 export type { AdmissionOutcome } from "./shared/admission";
 export { AuthSessionError, guestFallback } from "./googlemeet/join";
+export { meetingReached } from "./_host";
 export { joinMicrosoftTeams, waitForTeamsMeetingAdmission, checkForTeamsAdmissionSilent, prepareForTeamsRecording, leaveMicrosoftTeams, startTeamsRemovalMonitor };
 // The Teams anonymous-join origin guard. A meetup-join redirected to the Microsoft sign-in host
 // terminates the join THERE with `TeamsJoinRedirectError` — deliberately not an AdmissionError, so

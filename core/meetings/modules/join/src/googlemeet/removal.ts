@@ -1,6 +1,6 @@
 import { Page } from "playwright";
 import { log } from "../_host";
-import { googleRemovalIndicators } from "./selectors";
+import { googleCallControlsSelector, googleCallOverIndicators, googleRemovalIndicators } from "./selectors";
 
 // Function to check if bot has been removed from the meeting
 export async function checkForGoogleRemoval(page: Page): Promise<boolean> {
@@ -13,8 +13,11 @@ export async function checkForGoogleRemoval(page: Page): Promise<boolean> {
       log(`🚨 Google Meet removal detected: the page left Meet (now on ${host})`);
       return true;
     }
+    // neu-meet patch: more end screens, read only with the call controls gone from the page (counted, not checked for
+    // visibility: Meet hides the toolbar during a call)
+    const outOfCall = (await page.locator(googleCallControlsSelector).count()) === 0;
     // Check for removal indicators
-    for (const selector of googleRemovalIndicators) {
+    for (const selector of [...googleRemovalIndicators, ...(outOfCall ? googleCallOverIndicators : [])]) {
       try {
         const element = await page.locator(selector).first();
         if (await element.isVisible()) {

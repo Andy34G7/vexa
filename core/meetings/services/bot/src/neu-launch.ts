@@ -1,3 +1,5 @@
+import { guestFallback, meetingReached } from '@vexa/join';
+
 /**
  * neu-meet patch: a signed-in bot whose stored browser profile won't open joins as a guest instead of failing.
  *
@@ -19,4 +21,20 @@ export async function openProfile<T>(
       'Joining as a guest. Run `make login` again with this bot image.');
     return { session: await launch(freshDir()), restored: false };
   }
+}
+
+/**
+ * neu-meet patch: why this bot must not save its copy of the shared Google session at the end, or null when it may.
+ * Its copy would replace the durable one for every later bot, so only a copy known to be good goes back.
+ */
+export function whyNotSaved(durableCopyChanged: () => boolean): string | null {
+  // signed out, or the account already in the call, or refused. The fault may be this copy's alone (a restore that
+  // came down incomplete), with the durable one still good
+  if (guestFallback.joined) return 'this bot joined as a guest';
+  // stopped on a page before the waiting room (a sign-in page, an error): nothing shows the session still works
+  if (!meetingReached.yes) return 'this bot reached neither the waiting room nor the call';
+  // only over the copy this bot restored. The bots of a deployment share the session, and one that has been in a call
+  // for an hour would otherwise put its hour-old copy over what a bot that left since, or a fresh `make login`, stored
+  if (durableCopyChanged()) return 'the durable copy changed since this bot restored it';
+  return null;
 }
