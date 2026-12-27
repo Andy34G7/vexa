@@ -75,6 +75,17 @@ class InMemoryMeetingRepo:
                 return dict(m)
         return None
 
+    async def find_active_by_userdata_in_meeting(self, userdata_s3_path, platform, native_meeting_id) -> Optional[dict]:
+        for m in self._meetings.values():
+            if (
+                m["status"] in (*_ACTIVE_STATUSES, "needs_help", "stopping")
+                and m.get("data", {}).get("auth_userdata_path") == userdata_s3_path
+                and m["platform"] == platform
+                and m["native_meeting_id"] == native_meeting_id
+            ):
+                return dict(m)
+        return None
+
     async def find_latest(self, user_id, platform, native_meeting_id) -> Optional[dict]:
         rows = [
             m for m in self._meetings.values()

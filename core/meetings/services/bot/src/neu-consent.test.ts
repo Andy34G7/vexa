@@ -18,7 +18,8 @@ const all = () => true;
 
 check('consent: message from env, trimmed', consentMessage(meet, { VEXA_CONSENT_MESSAGE: ' Recording. ' }) === 'Recording.');
 check('consent: empty or unset = off', consentMessage(meet, { VEXA_CONSENT_MESSAGE: '  ' }) === '' && consentMessage(meet, {}) === '');
-check('consent: Google Meet only', consentMessage(teams, { VEXA_CONSENT_MESSAGE: 'x' }) === '');
+check('consent: Meet and Teams only', consentMessage(teams, { VEXA_CONSENT_MESSAGE: 'x' }) === 'x'
+  && consentMessage({ platform: 'zoom' } as Invocation, { VEXA_CONSENT_MESSAGE: 'x' }) === '');
 
 const args = logoBrowserArgs(meet, { VEXA_BOT_LOGO_FILE: '/app/neu-logo.y4m' }, all);
 check('logo: fake camera plays the frame', args.includes('--use-file-for-fake-video-capture=/app/neu-logo.y4m'), args.join(' '));

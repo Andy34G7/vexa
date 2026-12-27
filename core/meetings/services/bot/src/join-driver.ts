@@ -16,6 +16,7 @@ import {
 import type { BotStatus } from './contracts.js';
 import type { Invocation } from './config.js';
 import type { JoinDriver, JoinOutcome, JoinResult, JoinSignals } from './ports.js';
+import { startTeamsEveryoneLeftMonitor, type RemoteStreamsReading } from './neu-teams.js';
 
 /**
  * Map @vexa/join's typed AdmissionError `outcome` → a JoinOutcome (G1).
@@ -95,6 +96,8 @@ export function createJoinTimer(now: () => number = Date.now) {
 export function createBrowserJoinDriver(
   page: Page, inv: Invocation, now: () => number = Date.now,
   lastRemoteAudioAt?: () => number | undefined,  // neu-meet patch: the leave-when-everyone-left audio veto
+  remoteStreams?: () => RemoteStreamsReading | undefined,  // neu-meet patch: Teams' leave-when-everyone-left stream veto
+  onOthers?: () => void,  // neu-meet patch: the tiles show someone else (the silence rule waits longer, aloneness.ts)
 ): JoinDriver {
   const platform = joinPlatform(inv.platform);
   // The deadline the CONTROL PLANE issued for this run. A lobby wait is only an "expiry" relative
@@ -161,16 +164,17 @@ export function createBrowserJoinDriver(
     },
     lastSignals: () => lastSignals,
     onRemoval(cb) {
-      if (platform === 'teams') return startTeamsRemovalMonitor(page, cb);
+      if (platform === 'teams') return startTeamsRemovalMonitor(page, cb, undefined, undefined, inv.botName);
       if (platform === 'zoom')  return startZoomRemovalMonitor(page, cb);
       if (platform === 'jitsi') return startJitsiRemovalMonitor(page, cb);
       return startGoogleRemovalMonitor(page, cb);
     },
     onEveryoneLeft(cb) {
-      if (platform !== 'google_meet') return () => {};
       // always its own EVERYONE_LEFT_MS: automaticLeave.everyoneLeftTimeout is the silence rule's window (index.ts),
       // so tuning one would move the other
-      return startGoogleEveryoneLeftMonitor(page, cb, { lastHeardAt: lastRemoteAudioAt, botName: inv.botName });
+      if (platform === 'google_meet') return startGoogleEveryoneLeftMonitor(page, cb, { lastHeardAt: lastRemoteAudioAt, botName: inv.botName, onOthers });
+      if (platform === 'teams') return startTeamsEveryoneLeftMonitor(page, cb, { lastHeardAt: lastRemoteAudioAt, botName: inv.botName, remoteStreams, onOthers });
+      return () => {};
     },
     async leave(reason) {
       if (platform === 'teams') { await leaveMicrosoftTeams(page, undefined, reason); return; }

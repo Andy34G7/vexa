@@ -9,10 +9,12 @@
 import type { Page } from "playwright";
 import { joinGoogleMeeting } from "./googlemeet/join";
 import { waitForGoogleMeetingAdmission, checkForGoogleAdmissionSilent } from "./googlemeet/admission";
+import { knockUntilGoogleAccepts } from "./googlemeet/refusal";
 import { prepareForRecording, leaveGoogleMeet } from "./googlemeet/leave";
 import { startGoogleRemovalMonitor } from "./googlemeet/removal";
 import { startGoogleEveryoneLeftMonitor } from "./googlemeet/everyone-left";
-import { joinMicrosoftTeams } from "./msteams/join";
+import { joinMicrosoftTeams, rejoinTeams } from "./msteams/join";
+import { knockUntilTeamsAccepts } from "./msteams/refusal";
 import { waitForTeamsMeetingAdmission, checkForTeamsAdmissionSilent } from "./msteams/admission";
 import { prepareForRecording as prepareForTeamsRecording, leaveMicrosoftTeams } from "./msteams/leave";
 import { startTeamsRemovalMonitor } from "./msteams/removal";
@@ -106,10 +108,14 @@ export async function joinMeeting(page: Page, opts: JoinOptions): Promise<JoinRe
 
   let admitted: boolean;
   if (platform === "teams") {
-    await joinMicrosoftTeams(page, opts.meetingUrl, botConfig.botName!, botConfig);
-    admitted = await waitForTeamsMeetingAdmission(
-      page, botConfig.automaticLeave!.waitingRoomTimeout, botConfig,
-    );
+    // Teams can fail a knock ("Unable to join", "Connection failed"): knock again within the same lobby
+    // budget, while a host's denial stays final (msteams/refusal.ts). Every knock does the whole join again and navigates
+    // to the meeting link, as Meet's re-knock does; a later one (rejoinTeams) first checks no host denial is on screen.
+    admitted = await knockUntilTeamsAccepts(botConfig.automaticLeave!.waitingRoomTimeout, async (remainingMs, attempt) => {
+      if (attempt === 1) await joinMicrosoftTeams(page, opts.meetingUrl, botConfig.botName!, botConfig);
+      else await rejoinTeams(page, opts.meetingUrl, botConfig.botName!, botConfig);
+      return waitForTeamsMeetingAdmission(page, remainingMs, botConfig);
+    });
   } else if (platform === "zoom") {
     await joinZoomMeeting(page, opts.meetingUrl, botConfig.botName!, botConfig);
     admitted = await waitForZoomMeetingAdmission(
@@ -121,10 +127,12 @@ export async function joinMeeting(page: Page, opts: JoinOptions): Promise<JoinRe
       page, botConfig.automaticLeave!.waitingRoomTimeout, botConfig,
     );
   } else if (platform === "google_meet") {
-    await joinGoogleMeeting(page, opts.meetingUrl, botConfig.botName!, botConfig);
-    admitted = await waitForGoogleMeetingAdmission(
-      page, botConfig.automaticLeave!.waitingRoomTimeout, botConfig,
-    );
+    // Meet can refuse a knock outright ("You can't join this video call"); that refusal is
+    // flaky, so knock again within the same lobby budget (googlemeet/refusal.ts).
+    admitted = await knockUntilGoogleAccepts(page, botConfig.automaticLeave!.waitingRoomTimeout!, async (remainingMs) => {
+      await joinGoogleMeeting(page, opts.meetingUrl, botConfig.botName!, botConfig);
+      return waitForGoogleMeetingAdmission(page, remainingMs, botConfig);
+    });
   } else {
     // Explicit refusal, never a fallthrough: an unknown platform used to silently run the GOOGLE
     // MEET join flow against whatever URL it was handed — the wrong flow on the wrong site, failing
@@ -144,8 +152,14 @@ export { joinGoogleMeeting, waitForGoogleMeetingAdmission, checkForGoogleAdmissi
 // (AuthSessionError, an AdmissionError subclass) as the permanent `auth_session_missing` — never
 // collapsed into a transient (retried) `join_failure` (G1).
 export { AdmissionError } from "./shared/admission";
+// Meet refusing the knock itself ("You can't join this video call") — a typed `denial` whose message
+// starts with GOOGLE_JOIN_REFUSED, after GOOGLE_JOIN_MAX_KNOCKS knocks (googlemeet/refusal.ts).
+export { GoogleJoinRefusedError, GOOGLE_JOIN_REFUSED, GOOGLE_JOIN_MAX_KNOCKS } from "./googlemeet/refusal";
+// The Teams counterpart: a transient Teams failure of the knock, knocked on again TEAMS_JOIN_MAX_KNOCKS times, then a
+// typed `denial` whose message starts with TEAMS_JOIN_REFUSED (msteams/refusal.ts). A host's denial is not this.
+export { TeamsJoinRefusedError, TEAMS_JOIN_REFUSED, TEAMS_JOIN_MAX_KNOCKS } from "./msteams/refusal";
 export type { AdmissionOutcome } from "./shared/admission";
-export { AuthSessionError } from "./googlemeet/join";
+export { AuthSessionError, guestFallback } from "./googlemeet/join";
 export { joinMicrosoftTeams, waitForTeamsMeetingAdmission, checkForTeamsAdmissionSilent, prepareForTeamsRecording, leaveMicrosoftTeams, startTeamsRemovalMonitor };
 // The Teams anonymous-join origin guard. A meetup-join redirected to the Microsoft sign-in host
 // terminates the join THERE with `TeamsJoinRedirectError` — deliberately not an AdmissionError, so

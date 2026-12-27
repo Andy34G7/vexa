@@ -56,7 +56,13 @@ export const teamsWaitingRoomIndicators: string[] = [
   'text="Unable to join"'
 ];
 
-export const teamsRejectionIndicators: string[] = [
+// neu-meet patch: refusals come in two kinds, and only one may be knocked on again.
+//   - teamsHostDenialIndicators: a host's decision ("Sorry, but you were denied"). Final: knocking again would
+//     only pester the host.
+//   - teamsTransientFailureIndicators: Teams or the network failing the join ("Unable to join", "Connection
+//     failed", "Join failed"). Upstream reported these as a host denial; the bot knocks again (msteams/refusal.ts).
+// Copy that is in neither list is not read as transient: an unknown refusal is final.
+export const teamsHostDenialIndicators: string[] = [
   // Primary rejection message
   'text="Sorry, but you were denied"',
   'text=Sorry, but you were denied',
@@ -72,29 +78,48 @@ export const teamsRejectionIndicators: string[] = [
   'text=Request denied',
   'text="Admission denied"',
   'text=Admission denied',
-  'text="Unable to join"',
-  'text=Unable to join',
-  'text="Connection failed"',
-  'text=Connection failed',
-  'text="Join failed"',
-  'text=Join failed',
 
   // Rejection dialog elements
   '[role="dialog"]:has-text("denied")',
   '[role="alertdialog"]:has-text("denied")',
-  '[role="dialog"]:has-text("failed")',
-  '[role="alertdialog"]:has-text("failed")',
 
-  // Rejection button patterns that indicate failure/retry scenarios
   // NOTE: Be very specific here — broad selectors like button:has-text("OK"),
   // button[data-tid*="retry"], or [class*="error"] cause false positives on
   // Teams pre-join/lobby screens. Only include text-based denied indicators.
   'button[aria-label*="denied"]'
 ];
 
-// Teams removal/error state indicators
-export const teamsRemovalIndicators: string[] = [
-  // Strong removal/error messages
+export const teamsTransientFailureIndicators: string[] = [
+  'text="Unable to join"',
+  'text=Unable to join',
+  'text="Connection failed"',
+  'text=Connection failed',
+  'text="Join failed"',
+  'text=Join failed'
+
+  // NOTE: no generic `[role="dialog"]:has-text("failed")`. It is read on every lobby tick, and any unrelated dialog
+  // with "failed" in it (a camera or fake-device failure, say) would re-navigate and re-knock a join that is fine.
+];
+
+// Every refusal above, for callers that only need the union. The kind is decided in refusal.ts.
+export const teamsRejectionIndicators: string[] = [
+  ...teamsHostDenialIndicators,
+  ...teamsTransientFailureIndicators,
+];
+
+// Teams removal/error state indicators.
+//
+// neu-meet patch: split by how much evidence each needs, because a wrong leave can't be undone (the meeting
+// counts as served and the bot isn't sent again):
+//   - teamsRemovedIndicators: the host's removal text. Trusted on its own.
+//   - teamsCallEndedIndicators: the call is over (host ended it for all, or the bot left). The same words can sit
+//     in a chat line or a toast while the call goes on, so they count only once the in-call toolbar is gone.
+//   - teamsConnectionBlipIndicators: can be a network blip (the same false-positive class #600 documents for
+//     alerts). Same rule: only with the toolbar gone.
+// Copy is authored from Teams' English web client, not captured: take the real screens with the bot's screenshot
+// helper before trusting a new string.
+export const teamsRemovedIndicators: string[] = [
+  // Strong removal messages
   'text="You\'ve been removed from this meeting"',
   'text=You\'ve been removed from this meeting',
   'text=You’ve been removed from this meeting', // typographic apostrophe (live Teams copy)
@@ -102,16 +127,34 @@ export const teamsRemovalIndicators: string[] = [
   'text=You have been removed from this meeting',
   'text="Removed from meeting"',
   'text=Removed from meeting',
+];
 
-  // Error states
+export const teamsCallEndedIndicators: string[] = [
+  // Upstream's own end states
   'text="Meeting ended"',
   'text=Meeting ended',
   'text="Call ended"',
   'text=Call ended',
+  // What the host's "End meeting" (for all) leaves a guest on: "The meeting has ended" / "This meeting has ended"
+  'text=meeting has ended',
+  // What the bot's own leave, or a drop it did not ask for, leaves: "You left the meeting" (either apostrophe)
+  'text=You left the meeting',
+  'text=You\'ve left the meeting',
+  'text=You’ve left the meeting',
+];
+
+export const teamsConnectionBlipIndicators: string[] = [
   'text="Connection lost"',
   'text=Connection lost',
   'text="Unable to connect"',
   'text=Unable to connect'
+];
+
+// Every state above, for callers that only need the union. Removal itself is decided in removal.ts.
+export const teamsRemovalIndicators: string[] = [
+  ...teamsRemovedIndicators,
+  ...teamsCallEndedIndicators,
+  ...teamsConnectionBlipIndicators,
 
   // NOTE (#600): no generic role/class catch-alls here. `[role="alert"]`,
   // `[role="alertdialog"]`, `.error-message`, `.connection-error` and
@@ -121,6 +164,27 @@ export const teamsRemovalIndicators: string[] = [
   // false removal → self-leave → `completed(evicted)`, no transcript. The
   // removal signal is the removal/"meeting ended" TEXT above, which is
   // trustworthy; keep this list text-only.
+];
+
+// The in-call toolbar's hang-up button: there only while the call is on. Narrower than
+// teamsInitialAdmissionIndicators (which also takes any "Leave" label a post-call screen may carry).
+export const teamsInCallToolbarIndicators: string[] = [
+  'button[id="hangup-button"]',
+  'button[data-tid="hangup-main-btn"]'
+];
+
+// neu-meet patch: the screen Teams shows once it has lost the media connection and its own reconnect gave up
+// (captured live, 2026-11-14: "Oh dear! Your call has dropped. Please try again." with a "Rejoin call" and a
+// "Dismiss" button, no toolbar, no participant tiles). Handled in removal.ts by a grace period, one Rejoin click
+// and then the leave; never by teamsRemovalIndicators, which end the call at once.
+export const teamsCallDroppedIndicators: string[] = [
+  'text=Your call has dropped',
+  'button:has-text("Rejoin call")'
+];
+
+export const teamsRejoinButtonSelectors: string[] = [
+  'button:has-text("Rejoin call")',
+  'button:has-text("Rejoin")'
 ];
 
 // Teams UI interaction selectors
@@ -176,6 +240,15 @@ export const teamsCameraButtonSelectors: string[] = [
   'button[aria-label*="Turn off video"]',
   'button[aria-label*="Turn on video"]',
   'button[aria-label*="Turn video off"]',
+  'button[aria-label*="Turn video on"]'
+];
+
+// neu-meet patch: the same buttons when the camera is OFF (their label offers to turn it on). With the logo
+// frame (VEXA_BOT_LOGO_FILE) the bot keeps its camera on, so these are the only camera buttons it presses.
+export const teamsCameraTurnOnSelectors: string[] = [
+  'button[aria-label*="Turn on camera"]',
+  'button[aria-label*="Turn camera on"]',
+  'button[aria-label*="Turn on video"]',
   'button[aria-label*="Turn video on"]'
 ];
 

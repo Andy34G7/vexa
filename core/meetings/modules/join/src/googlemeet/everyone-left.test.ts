@@ -75,6 +75,14 @@ async function run(states: string[], stepMs: number, heardAt?: () => number | un
 
 (async () => {
   check('someone else stays: no leave', !(await run(['others'], 250)));
+  {  // neu-meet patch: tells the bot when someone else is on screen (its silence rule waits longer)
+    let cur = 'alone', seen = 0;
+    const page: any = { evaluate: async () => cur };
+    const stop = startGoogleEveryoneLeftMonitor(page, () => {}, { aloneMs: 100, pollMs: 10, onOthers: () => { seen++; } });
+    await sleep(50); const whileAlone = seen; cur = 'others'; await sleep(50); const withOthers = seen;
+    cur = 'unknown: breakout rooms'; await sleep(50); stop();
+    check('onOthers: called only while others are on screen (not alone, not unknown)', whileAlone === 0 && withOthers > 0 && seen === withOthers);
+  }
   check('others, then only the bot for the window: leaves', await run(['others', 'alone'], 200));
   check('only the bot from the start (nobody joined yet): no leave', !(await run(['alone'], 300)));
   check('unknown after others: no leave', !(await run(['others', 'unknown: x'], 200)));

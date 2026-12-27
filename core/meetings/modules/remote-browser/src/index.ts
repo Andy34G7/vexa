@@ -21,6 +21,7 @@ export {
   s3Sync,
   syncBrowserDataFromS3,
   syncBrowserDataToS3,
+  sessionVersion,
   saveSessionLocal,
   loadSessionLocal,
   cleanStaleLocks,

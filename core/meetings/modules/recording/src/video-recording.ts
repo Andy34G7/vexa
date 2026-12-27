@@ -36,6 +36,13 @@ export class VideoRecordingService {
   private display: string;
   private hwaccel: VideoHwAccel;
   private encodeH264: boolean;
+  // neu-meet patch: the video goes up in pieces while the call runs (startParts), so a bot that is killed keeps what
+  // it recorded until then. Before, the only upload was the whole file once the call was over.
+  private uploadedBytes = 0;  // of the file, already at meeting-api
+  private partSeq = 0;        // chunk_seq of the next piece
+  private partTimer: NodeJS.Timeout | null = null;
+  private partsOn = false;
+  private partBusy: Promise<void> = Promise.resolve();  // the piece on its way, if any; never rejects
 
   constructor(
     private meetingId: number,
@@ -120,16 +127,66 @@ export class VideoRecordingService {
   // meeting-api works on its reply after the whole body is sent, so a slower reply reads as a failed upload (the bot
   // keeps a copy the server may also store): raise it if meeting-api ever writes to remote storage inside the request
   async upload(callbackUrl: string, token: string, idleMs = 120_000): Promise<void> {
+    // neu-meet patch: the last piece. With no pieces sent before it (startParts not called, or an mp4), it is the
+    // whole file, as before.
+    this.partsOn = false;
+    if (this.partTimer) {
+      clearTimeout(this.partTimer);
+      this.partTimer = null;
+    }
+    await this.partBusy;  // a piece on its way lands (or fails) first, so the rest follows it in order
+    return this.uploadNext(callbackUrl, token, true, idleMs);
+  }
+
+  /**
+   * neu-meet patch: every intervalMs, upload what ffmpeg has written since the last piece, as the next chunk of the
+   * recording's video file (meeting-api joins a file's chunks in order, byte for byte). A piece that fails is sent
+   * again with the next one (30 s without progress counts as failed). webm only: an mp4 has its index at the end, so the pieces of an unfinished one can't be
+   * played. On a normal stop ffmpeg goes back and rewrites the header (duration, where the cues are), which is in a
+   * piece already sent; the pieces still play, and whoever needs to seek remuxes the file (neu-meet does).
+   */
+  startParts(callbackUrl: string, token: string, intervalMs = 15_000): void {
+    if (this.format !== 'webm' || this.partsOn) return;
+    this.partsOn = true;
+    // One piece at a time, the next one intervalMs after the last landed or failed. Pieces sent on a fixed beat would
+    // queue up behind a stalled meeting-api, and upload() would wait for each of them on stop, one idle timeout apiece.
+    const schedule = (delayMs: number) => {
+      this.partTimer = setTimeout(() => {
+        this.partBusy = this.uploadNext(callbackUrl, token, false, 30_000)
+          .catch((e: Error) => log(`[VideoRecording] piece ${this.partSeq} not uploaded, it goes with the next: ${e.message}`))
+          .then(() => { if (this.partsOn) schedule(intervalMs); });
+      }, delayMs);
+      this.partTimer.unref();
+    };
+    // The first piece half an interval in, so it never arrives together with the audio's first chunk (the recorder's
+    // timeslice is the same 15 s). meeting-api creates the recording from whichever chunk comes first; two first
+    // chunks at once each start their own and one file's chunk is stored under an id that is then dropped, so that
+    // file has no header: unplayable for the whole call.
+    schedule(intervalMs / 2);
+  }
+
+  /** neu-meet patch: the bytes after the last piece that arrived, as chunk partSeq. */
+  private async uploadNext(callbackUrl: string, token: string, isFinal: boolean, idleMs = 120_000): Promise<void> {
     if (!fs.existsSync(this.filePath)) {
       log(`[VideoRecording] File not found for upload: ${this.filePath}`);
       return;
     }
 
-    const fileData = await fs.promises.readFile(this.filePath);
-    const fileStats = await fs.promises.stat(this.filePath);
+    const from = this.uploadedBytes;
+    const size = (await fs.promises.stat(this.filePath)).size;
+    if (!isFinal && size <= from) return;  // nothing new; the last piece is sent even when empty (it closes the file)
+    const fh = await fs.promises.open(this.filePath, 'r');
+    let fileData: Buffer;
+    try {
+      const buf = Buffer.alloc(Math.max(0, size - from));
+      fileData = buf.subarray(0, (await fh.read(buf, 0, buf.length, from)).bytesRead);
+    } finally {
+      await fh.close();
+    }
+    const chunkSeq = this.partSeq;
     const durationSeconds = (Date.now() - this.startTime) / 1000;
 
-    log(`[VideoRecording] Uploading ${fileStats.size} bytes (${durationSeconds.toFixed(1)}s) to ${callbackUrl}`);
+    log(`[VideoRecording] Uploading piece ${chunkSeq}${isFinal ? ' (last)' : ''}: ${fileData.length} bytes from ${from} (${durationSeconds.toFixed(1)}s) to ${callbackUrl}`);
 
     const boundary = `----VexaVideoRecording${Date.now()}`;
     const contentTypeMap: Record<string, string> = {
@@ -145,8 +202,10 @@ export class VideoRecordingService {
       media_type: 'video',
       format: this.format,
       duration_seconds: durationSeconds,
-      file_size_bytes: fileStats.size,
+      file_size_bytes: fileData.length,
       start_time_utc: this.startTime ? new Date(this.startTime).toISOString() : undefined,
+      chunk_seq: chunkSeq,
+      is_final: isFinal,
     });
 
     const parts: Buffer[] = [];
@@ -180,12 +239,18 @@ export class VideoRecordingService {
           res.on('end', () => {
             if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
               log(`[VideoRecording] Upload successful: ${res.statusCode}`);
+              this.uploadedBytes = from + fileData.length;  // only now: a piece that failed is sent again
+              this.partSeq = chunkSeq + 1;
               resolve();
             } else {
               log(`[VideoRecording] Upload failed: ${res.statusCode} - ${responseData}`);
               reject(new Error(`Video upload failed with status ${res.statusCode}: ${responseData}`));
             }
           });
+          // neu-meet patch: a reply cut off after its headers ends with neither 'end' nor a request error. Unsettled,
+          // the piece would block every later one and upload() on stop, and with it the bot's leaving.
+          res.on('error', reject);
+          res.on('close', () => reject(new Error('video upload: the reply was cut off')));
         }
       );
       req.on('error', (err) => {
@@ -351,6 +416,9 @@ export class VideoRecordingService {
             // a realtime encode doesn't use: measured ~90 MB less RSS per bot, same file size, still ~18x realtime
             '-threads', '2',
             '-lag-in-frames', '0',
+            // neu-meet patch: each cluster (about 5 s) is on disk as soon as it's encoded, for startParts; without
+            // this ffmpeg holds up to 1 MiB back, minutes of a quiet call
+            '-flush_packets', '1',
           ];
         }
         outputFile = this.filePath; // .webm or .mp4

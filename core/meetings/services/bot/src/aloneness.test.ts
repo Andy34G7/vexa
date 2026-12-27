@@ -7,7 +7,9 @@ import {
   createSilenceAlonenessSource,
   deafCaptureGuardAdapter,
   resolveAloneSilenceWindowMs,
+  resolvePatientSilenceMs,
   silenceAlonenessAdapter,
+  PRESENCE_FRESH_MS,
 } from './aloneness.js';
 
 let failed = 0;
@@ -41,6 +43,8 @@ const quietEnergy = 0.001;
 function fixture(windowMs = 1_000, extra: {
   adapters?: Parameters<typeof createSilenceAlonenessSource>[0]['adapters'];
   onCaptureFault?: () => void;
+  patientMs?: number;
+  othersOnScreenAt?: () => number | undefined;
 } = {}) {
   const clock = new FakeClock();
   const scheduler = new FakeScheduler();
@@ -51,6 +55,8 @@ function fixture(windowMs = 1_000, extra: {
     windowMs,
     adapters: extra.adapters,
     onCaptureFault: extra.onCaptureFault,
+    patientMs: extra.patientMs,
+    othersOnScreenAt: extra.othersOnScreenAt,
     now: clock.now,
     pollMs: 10,
     setInterval: scheduler.setInterval,
@@ -432,6 +438,96 @@ function fixture(windowMs = 1_000, extra: {
     DEFAULT_ALONE_SILENCE_WINDOW_MS === 600_000);
   check('invalid env falls back to module default',
     resolveAloneSilenceWindowMs(undefined, { BOT_ALONE_SILENCE_WINDOW_MS: 'nope' }, () => {}) === 600_000);
+}
+
+// neu-meet patch: the patient window (nobody heard yet, or someone on screen but quiet).
+{
+  // early bot, nobody comes for a while: the patient window, not the normal one
+  const f = fixture(1_000, { patientMs: 5_000 });
+  let fired = 0;
+  f.activity.ready();
+  f.source.onAlone(() => fired++);
+  f.clock.advance(4_999); f.scheduler.tick();
+  check('patient: nobody heard yet, silence past W but before P does not fire', fired === 0);
+  f.clock.advance(1); f.scheduler.tick();
+  check('patient: nobody heard yet, fires at P', fired === 1);
+  check('patient: verdict says nobody was heard', f.logs.some((l) => l.includes('heard_anyone=false')));
+}
+{
+  // someone heard, then everyone quiet and nobody on screen: back to the normal window
+  const f = fixture(1_000, { patientMs: 5_000, othersOnScreenAt: () => undefined });
+  let fired = 0;
+  f.activity.ready();
+  f.source.onAlone(() => fired++);
+  f.clock.advance(100); f.activity.observeRemoteEnergy(loudEnergy);
+  f.clock.advance(1_000); f.scheduler.tick();
+  check('patient: heard someone, nobody on screen: normal window', fired === 1);
+}
+{
+  // the 11-20 case: hello, then quiet, tiles still show them: waits P from the last voice
+  let seenAt: number | undefined;
+  const f = fixture(1_000, { patientMs: 5_000, othersOnScreenAt: () => seenAt });
+  let fired = 0;
+  f.activity.ready();
+  f.source.onAlone(() => fired++);
+  f.activity.observeRemoteEnergy(loudEnergy);
+  for (let t = 0; t < 4_900; t += 100) { f.clock.advance(100); seenAt = f.clock.now(); f.scheduler.tick(); }
+  check('patient: someone on screen but quiet, past W: stays', fired === 0);
+  f.clock.advance(100); seenAt = f.clock.now(); f.scheduler.tick();
+  check('patient: someone on screen but quiet, fires at P', fired === 1);
+}
+{
+  // a stale tile reading doesn't count
+  const f = fixture(1_000, { patientMs: 60_000, othersOnScreenAt: () => 0 });
+  let fired = 0;
+  f.activity.ready();
+  f.source.onAlone(() => fired++);
+  f.activity.observeRemoteEnergy(loudEnergy);
+  f.clock.advance(PRESENCE_FRESH_MS + 1_000); f.scheduler.tick();
+  check('patient: tile reading older than PRESENCE_FRESH_MS: normal window', fired === 1);
+}
+{
+  // heard survives a capture restart (it's about the room)
+  const f = fixture(1_000, { patientMs: 5_000 });
+  let fired = 0;
+  f.activity.ready();
+  f.activity.observeRemoteEnergy(loudEnergy);
+  f.activity.unavailable(); f.activity.ready();
+  f.source.onAlone(() => fired++);
+  f.clock.advance(1_000); f.scheduler.tick();
+  check('patient: heard before a capture restart still counts as heard', fired === 1);
+}
+{
+  // a deaf capture is still found, and repaired once, at W, not at P
+  let repairs = 0;
+  const f = fixture(1_000, { patientMs: 5_000, othersOnScreenAt: () => undefined, onCaptureFault: () => { repairs++; } });
+  let fired = 0;
+  f.activity.ready();
+  f.activity.observeStreamPresence(2);
+  f.source.onAlone(() => fired++);
+  f.clock.advance(1_000); f.activity.observeStreamPresence(2); f.scheduler.tick();
+  check('patient: deaf capture repaired at W even while nobody has been heard', repairs === 1 && fired === 0);
+}
+{
+  // someone on screen goes stale after more than W of quiet: the normal window applies on that tick
+  let seenAt: number | undefined = 0;
+  const f = fixture(1_000, { patientMs: 5_000, othersOnScreenAt: () => seenAt });
+  let fired = 0;
+  f.activity.ready();
+  f.activity.observeRemoteEnergy(loudEnergy);
+  f.source.onAlone(() => fired++);
+  for (let t = 0; t < 2_000; t += 100) { f.clock.advance(100); seenAt = f.clock.now(); f.scheduler.tick(); }
+  check('patient: on screen for 2 s of quiet: stays', fired === 0);
+  f.clock.advance(PRESENCE_FRESH_MS); f.scheduler.tick();
+  check('patient: on-screen reading gone stale after > W of quiet: leaves', fired === 1);
+}
+check('patient: default 20 min', resolvePatientSilenceMs(600_000, {}, () => {}) === 20 * 60_000);
+check('patient: env override', resolvePatientSilenceMs(600_000, { BOT_PATIENT_SILENCE_MS: '900000' }, () => {}) === 900_000);
+check('patient: never shorter than the normal window', resolvePatientSilenceMs(600_000, { BOT_PATIENT_SILENCE_MS: '1000' }, () => {}) === 600_000);
+{
+  const warned: string[] = [];
+  check('patient: invalid env warns and uses the default',
+    resolvePatientSilenceMs(600_000, { BOT_PATIENT_SILENCE_MS: 'soon' }, (m) => warned.push(m)) === 20 * 60_000 && warned.length === 1);
 }
 
 console.log(failed

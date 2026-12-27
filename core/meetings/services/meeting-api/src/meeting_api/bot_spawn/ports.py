@@ -61,6 +61,14 @@ class MeetingRepo(Protocol):
         the identity is deployment-scoped, not per-user."""
         ...
 
+    async def find_active_by_userdata_in_meeting(
+        self, userdata_s3_path: str, platform: str, native_meeting_id: str
+    ) -> Optional[dict]:
+        """neu-meet patch: any user's ACTIVE meeting for THIS call (platform + native id) whose
+        spawn carried this ``userdata_s3_path``, or ``None``. One account can't be in one call
+        twice (the second join takes the call over), so such a spawn goes as a guest."""
+        ...
+
     async def find_latest(self, user_id: int, platform: str, native_meeting_id: str) -> Optional[dict]:
         """The user's MOST-RECENT meeting for ``(platform, native_id)`` regardless of status, or
         ``None``. ``continue_meeting`` reuses this row when it is TERMINAL (completed/failed)."""

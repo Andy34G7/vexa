@@ -1,7 +1,8 @@
 /**
- * neu-meet patch: Neu Notetaker's consent notice and logo tile (Google Meet only).
+ * neu-meet patch: Neu Notetaker's consent notice and logo tile (the logo on Google Meet only: with it on, Teams' media
+ * session failed 40-60 s after admission, so Teams bots join with no camera; see neu-teams.ts).
  *
- * - Consent: once admitted, the bot posts VEXA_CONSENT_MESSAGE in the Meet chat. Vexa 0.12 has no
+ * - Consent: once admitted, the bot posts VEXA_CONSENT_MESSAGE in the Meet chat (Teams: neu-teams.ts, best effort). Vexa 0.12 has no
  *   chat-send API for Meet (the gateway's chat POST is a "signed gap"), so the bot types it itself.
  * - Logo: a Meet guest can't have a profile photo, so the bot's camera shows a still frame instead
  *   (VEXA_BOT_LOGO_FILE, a .y4m that Chromium's fake capture device loops).
@@ -20,7 +21,7 @@ const CHAT_BOX = 'textarea[aria-label*="Send a message" i]';
 const SILENCE = '/app/silence.wav';
 
 export function consentMessage(inv: Invocation, env: NodeJS.ProcessEnv = process.env): string {
-  return inv.platform === 'google_meet' ? (env.VEXA_CONSENT_MESSAGE ?? '').trim() : '';
+  return inv.platform === 'google_meet' || inv.platform === 'teams' ? (env.VEXA_CONSENT_MESSAGE ?? '').trim() : '';
 }
 
 /** Chromium flags for the logo tile; none when it's off or a file is missing (a fake mic without
@@ -85,7 +86,7 @@ export function meetCamera(click: boolean): 'on' | 'off' | 'locked' | 'none' {
 
 /** At most this many times a call the bot turns its camera back on (someone who keeps turning it off wins);
  *  after this many presses in a row that don't take, it only tries again every retryMs. */
-const CAMERA_TURN_ONS = 3;
+export const CAMERA_TURN_ONS = 3;
 
 /** Once at firstMs, then every 15 s for the whole call, closes the two Meet tips the camera brings up on the bot's screen (with
  *  closeTips off, "Camera might be blocked" is only logged: closing it turned the camera off, seen live), which is

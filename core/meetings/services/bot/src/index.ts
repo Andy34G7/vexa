@@ -38,7 +38,8 @@ import { uploadSignalTapes } from './signal-upload.js';
 import { createSttFaultReporter } from './stt-faults.js';
 import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, type BrowserSession, type SpeakController } from './capture-bridge.js';
 import { consentMessage, dismissMeetPopups, logoBrowserArgs, postMeetChat } from './neu-consent.js';
-import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
+import { dismissTeamsPopups, keepTeamsCameraOn, postTeamsChat } from './neu-teams.js';
+import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs, resolvePatientSilenceMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
 import type {
   JoinDriver,
@@ -221,6 +222,11 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   const speakerStreamConfig = speakerStreamConfigFromEnv(env);
   const remoteAudioActivity = createRemoteAudioActivityTap();
   const aloneSilenceWindowMs = resolveAloneSilenceWindowMs(inv.automaticLeave?.everyoneLeftTimeout, env);
+  // neu-meet patch: a caller's own everyoneLeftTimeout is kept as given
+  const callerLeft = inv.automaticLeave?.everyoneLeftTimeout;
+  const patientMs = typeof callerLeft === 'number' && Number.isFinite(callerLeft) && callerLeft > 0
+    ? aloneSilenceWindowMs : resolvePatientSilenceMs(aloneSilenceWindowMs, env);
+  let othersOnScreenAt: number | undefined;  // neu-meet patch: set by the everyone-left monitors (join-driver)
   // #1192: the guard's one repair attempt, resolved late — the aloneness monitor is built before
   // the browser exists, and the restart needs the live page. Unset until the session launches
   // (and after a launch failure), in which case the guard just holds and keeps checking.
@@ -228,14 +234,20 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   const aloneness = createSilenceAlonenessSource({
     activity: remoteAudioActivity,
     windowMs: aloneSilenceWindowMs,
+    patientMs,
+    othersOnScreenAt: () => othersOnScreenAt,
     onCaptureFault: () => restartCapture?.(),
   });
-  console.log(`[bot] aloneness: silence adapter + deaf-capture guard enabled (window_ms=${aloneSilenceWindowMs})`);
+  console.log(`[bot] aloneness: silence adapter + deaf-capture guard enabled (window_ms=${aloneSilenceWindowMs},`
+    + ` patient_ms=${patientMs})`);
   if (speakerStreamConfig) console.log(`[bot] speaker-stream tuning enabled: ${JSON.stringify(speakerStreamConfig)}`);
 
   try {
     session = await launchBrowser(inv);                                   // L4 (O6/VM)
-    join = createBrowserJoinDriver(session.page, inv, Date.now, () => remoteAudioActivity.snapshot().lastRemoteAudioAt);
+    join = createBrowserJoinDriver(session.page, inv, Date.now, () => remoteAudioActivity.snapshot().lastRemoteAudioAt, () => {
+      const s = remoteAudioActivity.snapshot();
+      return { connected: s.streamsConnected, observedAt: s.streamsObservedAt, presentAt: s.streamsPresentAt };
+    }, () => { othersOnScreenAt = Date.now(); });  // neu-meet patch (0025)
     botPipeline = createBotPipeline(inv, transcript, {
       // When recording, tee every STT round-trip to <session>.stt.jsonl (the capture/STT/assembly bisect).
       transcribe: signalRecorder ? wrapTranscribeWithTap(createTranscribe(inv), signalRecorder.path) : undefined,
@@ -292,13 +304,19 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
       startCapture: () => {                                                                  // on the live meeting page
         // neu-meet patch: tell everyone the call is recorded, once admitted; runs beside capture, never fails it
         const notice = consentMessage(inv, env);
-        if (notice) void postMeetChat(sess.page, notice);
+        // (Teams: best effort, the call is recorded whether or not the chat takes it, see postTeamsChat)
+        if (notice) void (inv.platform === 'teams' ? postTeamsChat(sess.page, notice) : postMeetChat(sess.page, notice));
         const stopTips = inv.platform === 'google_meet'
           // the "Camera might be blocked" tip is left open: seen live, closing it turned the camera (the logo) off
           ? dismissMeetPopups(sess.page, undefined, logoBrowserArgs(inv, env).length > 0, undefined, undefined, /* closeTips */ false) : () => {};
+        // Teams: the logo camera kept on, as Meet's sweep does, and the allowlisted pop-ups closed
+        const logoOn = logoBrowserArgs(inv, env).length > 0;
+        const stopTeamsCamera = inv.platform === 'teams' && logoOn ? keepTeamsCameraOn(sess.page) : () => {};
+        const stopTeamsPopups = inv.platform === 'teams' ? dismissTeamsPopups(sess.page, undefined, logoOn) : () => {};
+        const stopSweeps = () => { stopTips(); stopTeamsCamera(); stopTeamsPopups(); };
         // stopped with capture, so nothing is clicked while the bot leaves
         return startCaptureBridge(sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity)
-          .then((stop) => async () => { stopTips(); await stop(); }, (e) => { stopTips(); throw e; });
+          .then((stop) => async () => { stopSweeps(); await stop(); }, (e) => { stopSweeps(); throw e; });
       },
       startRecording: rec ? async () => {                                                    // MediaRecorder → recording.v1
         const stopAudio = await startRecording(sess.page, inv, rec);
@@ -307,10 +325,14 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
         // recording's video media file (meeting-api already accepts media_type "video").
         const video = new VideoRecordingService(inv.meeting_id ?? 0, inv.connectionId ?? '');
         video.start();                                                                       // never throws: a missing ffmpeg is logged
+        // neu-meet patch: in pieces every 15 s while the call runs, so a bot that is killed mid-call (a crash, its
+        // node going away) keeps the video up to then; upload() below sends the rest.
+        if (inv.recordingUploadUrl) video.startParts(inv.recordingUploadUrl, inv.internalSecret ?? '');
         return async () => {
           await stopAudio();
           await video.stop();                                                                // SIGTERM → webm finalized
-          // a failed upload keeps the file (the only copy) in the exited container, for `docker cp`
+          // a failed upload keeps the file (the whole recording; the pieces sent so far are at meeting-api) in the
+          // exited container, for `docker cp`
           const uploaded = !inv.recordingUploadUrl || await video.upload(inv.recordingUploadUrl, inv.internalSecret ?? '')
             .then(() => true, (e) => { console.error(`[bot] video upload failed, kept ${video.getFilePath()}: ${serr(e)}`); return false; });
           if (uploaded) await video.cleanup();
@@ -356,7 +378,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   // exit code on BOTH orphaned bots). Wire before run(); release the listeners after.
   const releaseSignals = installSignalHandlers({ stop: (reason) => orchestrator.stop(reason) });
   try {
-    const result = await orchestrator.run({ maxActiveMs: deriveMaxActiveMs(inv, aloneSilenceWindowMs, env) });
+    const result = await orchestrator.run({ maxActiveMs: deriveMaxActiveMs(inv, Math.max(aloneSilenceWindowMs, patientMs), env) });
     return result.exitCode;
   } finally {
     releaseSignals();
