@@ -32,6 +32,13 @@ export const GOOGLE_JOIN_REFUSED = "google_meet_join_refused";
  *  these is reported as refused rather than knocked on until the lobby budget runs out. */
 export const GOOGLE_JOIN_MAX_KNOCKS = 3;
 
+/** neu-meet patch: a signed-in bot Meet refuses this many times knocks as a guest from then on. Meet can refuse the
+ *  account itself, every time, where it lets a guest ask. Two, because a single refusal is often a fluke and a guest
+ *  has to wait for someone to let it in. */
+export const GOOGLE_SIGNED_IN_KNOCKS = 2;
+/** …and gets one knock more in all, so that the guest has two of its own. */
+export const GOOGLE_SIGNED_IN_MAX_KNOCKS = 4;
+
 // The two calls whose 403 is Meet refusing this join. Group 1 names the call in the evidence.
 const REFUSING_RPC = /(MeetingSpaceService\/ResolveMeetingSpace|MeetingDeviceService\/CreateMeetingDevice)/;
 
@@ -105,7 +112,7 @@ export async function throwIfGoogleJoinRefused(page: Page, context: string): Pro
 
 /**
  * Run one knock (`knock` = join click + admission wait) and knock again while Meet refuses it, up to
- * GOOGLE_JOIN_MAX_KNOCKS. Any other outcome — admitted, denied by the host, a lobby timeout, a crash
+ * `maxKnocks`. Any other outcome — admitted, denied by the host, a lobby timeout, a crash
  * — ends the loop as it is. `knock` receives the lobby budget still left, so re-knocks never extend
  * the wait the control plane issued.
  */
@@ -114,6 +121,7 @@ export async function knockUntilGoogleAccepts(
   timeoutMs: number,
   knock: (remainingMs: number) => Promise<boolean>,
   now: () => number = Date.now,
+  maxKnocks = GOOGLE_JOIN_MAX_KNOCKS,
 ): Promise<boolean> {
   const deadline = now() + timeoutMs;
   for (let attempt = 1; ; attempt++) {
@@ -122,10 +130,10 @@ export async function knockUntilGoogleAccepts(
       return await knock(Math.max(deadline - now(), 0));
     } catch (e) {
       if (!(e instanceof GoogleJoinRefusedError)) throw e;
-      if (attempt >= GOOGLE_JOIN_MAX_KNOCKS || deadline - now() <= 0) {
+      if (attempt >= maxKnocks || deadline - now() <= 0) {
         throw new GoogleJoinRefusedError(e.evidence, attempt);
       }
-      log(`🔁 Google Meet refused knock ${attempt} of ${GOOGLE_JOIN_MAX_KNOCKS} (${e.evidence}); knocking again`);
+      log(`🔁 Google Meet refused knock ${attempt} of ${maxKnocks} (${e.evidence}); knocking again`);
     }
   }
 }

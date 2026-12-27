@@ -59,10 +59,8 @@ export const googleWaitingRoomIndicators: string[] = [
 // `DisconnectedError, EndCause = 72, StartupCode = 200`, and the lobby becomes "You can't join this
 // video call" with a "Return to home screen" button (a waiting indicator, #471). No meeting device
 // exists, so the host has nothing to admit. Admission checks this before the waiting room.
-export const googleJoinRefusedIndicators: string[] = [
-  "text=You can't join this video call",
-  'text=You can’t join this video call', // typographic apostrophe
-];
+// neu-meet patch: Meet also words it "You can't join this call"; one pattern for both, and for either apostrophe.
+export const googleJoinRefusedIndicators: string[] = ['text=/you can.t join this (video )?call/i'];
 
 // Google's Gemini "take notes for me" in-call consent prompt (Vexa-ai/vexa#454,
 // @thatditsyboy; issue #429). This is a consent gate, not mere chrome: until a
@@ -270,6 +268,32 @@ export const googleRemovalIndicators: string[] = [
   // bot's camera on, Meet shows more alerts, none of which mean the call is over)
 ];
 
+// neu-meet patch: the other screens Meet shows once the bot is out. Whole texts, and removal.ts reads them only when
+// the call controls are gone: a participant can type any of these sentences into the chat.
+export const googleCallOverIndicators: string[] = [
+  // removed by the host
+  `text="You've been removed from the meeting"`,
+  'text="You’ve been removed from the meeting"',
+  'text="You were removed from the meeting"',
+  'text="You have been removed from the meeting"',
+  'text="Someone removed you from the meeting"',
+  'text="Removed from the meeting"',
+  'text="Removed from meeting"',
+  `text="You can't rejoin this meeting"`,
+  'text="You can’t rejoin this meeting"',
+  // the call is over
+  'text="The call ended"',
+  'text="This call has ended"',
+  'text="Your call has ended"',
+  'text="This meeting has ended"',
+  'text="The meeting has ended"',
+  'text="Meeting is over"',
+  'text="The host has ended the meeting"',
+  'text="Your host ended the meeting for everyone"',
+  'text="You returned to the home screen"',
+];
+export const googleCallControlsSelector = 'button[aria-label*="Leave call"]';
+
 // Google Meet UI interaction selectors.
 //
 // ORDER IS AUTHORITATIVE: join.ts resolves these lists top-down on every poll,
@@ -351,10 +375,12 @@ export const googleMicrophoneButtonSelectors: string[] = [
 // could not fill its name. The lobby has exactly one editable text input, so
 // match by structure/role; keep the English aria-label + placeholder as
 // fallbacks.
-// neu-meet patch: the page Meet shows when it refuses a guest outright (a 403 at join, seen live). About 60 s later it
-// moves on to Meet's home page, whose meeting-code box the name-input wait took for the name field. Meet words it
-// "You can't join this video call" or "You can't join this call".
-export const googleCantJoinSelectors: string[] = ['text=/can.t join this (video )?call/i'];
+// neu-meet patch: since 12 Nov 2026 some guest lobbies ask first: "Continue as guest" / "Or sign in to join", with no
+// name field until the first is pressed.
+export const googleContinueAsGuestSelectors: string[] = [
+  'button:has-text("Continue as guest")',
+  '[role="button"]:has-text("Continue as guest")',
+];
 
 export const googleNameInputSelectors: string[] = [
   // Locale-agnostic: the single text input in the pre-join lobby form.

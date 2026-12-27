@@ -41,6 +41,7 @@ import { openProfile } from './neu-launch.js';
 import type { RecordingMasterFormat } from '@vexa/recording';
 import { isVideoRecording, isMixedLanePlatform, isPerTrackLanePlatform, type Invocation } from './config.js';
 import { logoBrowserArgs } from './neu-consent.js';
+import { whyNotSaved } from './neu-launch.js';
 import type { BotPipeline } from './pipeline.js';
 import type { BotRecordingSink } from './recording.js';
 import type { TelemetrySink } from './ports.js';
@@ -683,18 +684,10 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
       // spawn restores the freshest state instead of a decaying snapshot. Clean teardown only:
       // a SIGKILL never reaches close(), so a hard-killed meeting keeps the last durable copy.
       // Failures are attributed warnings, bounded per upload — teardown never hangs on S3.
-      // neu-meet patch: not from a bot that joined as a guest after all (signed out, or the account already in the
-      // call). Its copy would replace the durable one for every later bot, and the fault may be this copy's alone
-      // (a restore that came down incomplete), with the durable one still good.
-      if (inv.authenticated && inv.userdataS3Path && guestFallback.joined) {
-        console.log('[bot] session not written back: this bot joined as a guest');
-      } else if (inv.authenticated && inv.userdataS3Path && sessionVersion(s3Config) !== restoredVersion) {
-        // neu-meet patch: only over the copy this bot restored. The bots of a deployment share the session, and
-        // one that has been in a call for an hour would otherwise put its hour-old copy over what a bot that left
-        // since, or a fresh `make login`, has stored.
-        console.log('[bot] session not written back: the durable copy changed since this bot restored it');
-      } else if (inv.authenticated && inv.userdataS3Path) {
-        try {
+      if (inv.authenticated && inv.userdataS3Path) {
+        const why = whyNotSaved(() => sessionVersion(s3Config) !== restoredVersion);  // neu-meet patch
+        if (why) console.log(`[bot] session not written back: ${why}`);
+        else try {
           syncBrowserDataToS3(s3Config, dataDir);
         } catch (e) {
           console.error(`[bot] session write-back failed (durable copy stays at last restore): ${String(e)}`);

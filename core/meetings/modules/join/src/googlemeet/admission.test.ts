@@ -54,6 +54,7 @@ import {
   GoogleJoinRefusedError, GOOGLE_JOIN_REFUSED, watchGoogleJoinRefusal, checkForGoogleJoinRefused,
 } from './refusal';
 import { setHooks } from '../_host';
+import { googleJoinRefusedIndicators } from './selectors';
 const GRACE_MS: number = (admission as any).CAPTCHA_SOLVE_GRACE_MS ?? 120_000;
 
 /**
@@ -334,7 +335,7 @@ async function outcomeOf(run: Promise<unknown>, watchdogMs = 10_000): Promise<st
   //     this video call" plus "Return to home screen". Pre-fix that button read as the waiting room:
   //     awaiting_admission, then 900 s of polling a page with nothing behind it (34824: join_failure
   //     "no meeting indicators found", attributed system_fault). It is Meet refusing the join.
-  const REFUSED_COPY = "text=You can't join this video call";
+  const REFUSED_COPY = googleJoinRefusedIndicators[0];
   {
     resetEscalation();
     const page = mockPage([REFUSED_COPY, 'button:has-text("Return to home screen")']);
@@ -365,13 +366,7 @@ async function outcomeOf(run: Promise<unknown>, watchdogMs = 10_000): Promise<st
     await checkForWaitingRoomIndicators(mockPage(['text=Asking to be let in', 'button:has-text("Return to home screen")'])),
     true,
   );
-  // The typographic apostrophe Meet also uses.
-  {
-    resetEscalation();
-    const page = mockPage(['text=You can’t join this video call']);
-    const got = await outcomeOf(waitForGoogleMeetingAdmission(page, 20_000, {} as any));
-    check('"You can’t join" (typographic apostrophe) → AdmissionError(\'denial\')', got === 'AdmissionError:denial', true, got);
-  }
+  // (both of Meet's wordings and both apostrophes: session.test.ts)
   // The network signal alone (screen already gone): CreateMeetingDevice 403, then the 60 s redirect
   // to workspace.google.com, where no waiting-room or admission indicator matches and the wait would
   // run its whole budget. The refusal must end it: no request ever reached the host.

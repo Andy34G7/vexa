@@ -59,7 +59,11 @@ export function setHooks(h: Partial<Hooks>): void { hooks = { ...defaultHooks, .
 export async function callJoiningCallback(_botConfig: BotConfig): Promise<void> {
   await hooks.onState("joining");
 }
+/** neu-meet patch: set once the bot has been in the waiting room or the call. Before that its browser may never have
+ *  been past a sign-in or error page, and its copy of the session is not worth saving. One bot per process. */
+export const meetingReached = { yes: false };
 export async function callAwaitingAdmissionCallback(_botConfig: BotConfig): Promise<void> {
+  meetingReached.yes = true;
   await hooks.onState("awaiting_admission");
 }
 export async function callLeaveCallback(_botConfig: BotConfig, ...rest: any[]): Promise<void> {

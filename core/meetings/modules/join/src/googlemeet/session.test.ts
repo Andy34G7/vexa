@@ -23,8 +23,11 @@
  */
 
 import { joinGoogleMeeting, isGoogleSignedOutLobby, isGoogleSignInUrl, guestFallback } from './join';
-import { googleAuthJoinCtaSelectors, googleSignedOutLobbyProbeSelectors, googleCantJoinSelectors, googleNameInputSelectors, googleJoinButtonSelectors } from './selectors';
+import { googleAuthJoinCtaSelectors, googleSignedOutLobbyProbeSelectors, googleJoinRefusedIndicators, googleContinueAsGuestSelectors, googleNameInputSelectors, googleJoinButtonSelectors } from './selectors';
 import { AdmissionError } from '../shared/admission';
+import { GoogleJoinRefusedError } from './refusal';
+import { joinMeeting } from '../index';
+import { meetingReached } from '../_host';
 
 // Structural (locale-agnostic) vs English-literal selector split, derived from
 // the exported arrays so the fixtures track the shipped selectors.
@@ -236,6 +239,7 @@ function check(name: string, ok: boolean, detail = '') {
     const err = await join(page).then(() => null, (e: unknown) => e);
     check('signed-out non-English lobby → joins as a guest (no error)', err === null, String(err));
     check('…its name typed, asked to join once', page.fills[0] === 'Vexa Bot' && page.clicks.length === 1, `fills: ${page.fills} clicks: ${page.clicks}`);
+    guestFallback.joined = false;
   }
 
   // 4. Signed-in non-English lobby, not pre-admitted → knock proceeds.
@@ -259,11 +263,11 @@ function check(name: string, ok: boolean, detail = '') {
     const lobby = 'https://meet.google.com/meet/abc-defg-hij?hl=en';
     const guestJoin = (page: any) => joinGoogleMeeting(page, 'https://meet.google.com/abc-defg-hij', 'Vexa Bot', guest)
       .then(() => null, (e: unknown) => e);
-    let page = mockPage([googleCantJoinSelectors[0]], lobby);
+    let page = mockPage([googleJoinRefusedIndicators[0]], lobby);
     let err = await guestJoin(page);
-    check("\"can't join this video call\" page → AdmissionError(join_failure), name not typed",
-      err instanceof AdmissionError && err.outcome === 'join_failure' && page.fills.length === 0, String(err));
-    const [, source, flags] = googleCantJoinSelectors[0].match(/^text=\/(.*)\/(\w*)$/)!;
+    check("\"can't join this video call\" page → a refusal, which is knocked on again; name not typed",
+      err instanceof GoogleJoinRefusedError && page.fills.length === 0, String(err));
+    const [, source, flags] = googleJoinRefusedIndicators[0].match(/^text=\/(.*)\/(\w*)$/)!;
     const refusal = new RegExp(source, flags);
     check("the refusal selector matches both of Meet's wordings",
       ["You can't join this video call", 'You can’t join this call'].every((t) => refusal.test(t))
@@ -276,6 +280,80 @@ function check(name: string, ok: boolean, detail = '') {
     err = await guestJoin(page);
     check('the guest lobby → name typed, asked to join', err === null && page.fills[0] === 'Vexa Bot'
       && page.clicks.includes(googleJoinButtonSelectors[0]), String(err));
+  }
+
+  // neu-meet patch: "Continue as guest" comes before the name field. Only the press brings the lobby.
+  console.log('\n=== neu-meet: the "Continue as guest" step ===');
+  {
+    const STEP = googleContinueAsGuestSelectors[0];
+    // the structural join selector matches the step's button too
+    const guestStep = () => {
+      const visible = [STEP, ...CTA_STRUCTURAL];
+      const page = mockPage(visible);
+      const locator = page.locator;
+      page.locator = (sel: string) => {
+        const first = locator(sel).first();
+        return { first: () => ({ ...first, elementHandle: async () => {
+          const h = await first.elementHandle();
+          return h && { ...h, click: async () => {
+            await h.click();
+            if (sel === STEP) visible.splice(0, visible.length, googleNameInputSelectors[0], googleJoinButtonSelectors[0]);
+          } };
+        } }) };
+      };
+      return page;
+    };
+    for (const authenticated of [false, true]) {
+      const page = guestStep();
+      const err = await joinGoogleMeeting(page, 'https://meet.google.com/abc-defg-hij', 'Vexa Bot', { ...authConfig, authenticated })
+        .then(() => null, (e: unknown) => e);
+      const who = authenticated ? 'a signed-in bot whose session lapsed' : 'a guest bot';
+      check(`${who} presses it once, types its name, asks to join`, err === null && page.fills[0] === 'Vexa Bot'
+        && page.clicks.join() === [STEP, googleJoinButtonSelectors[0]].join(), `${err} fills: ${page.fills} clicks: ${page.clicks}`);
+      check('…on record as a guest only when it was meant to be signed in', guestFallback.joined === authenticated);
+      guestFallback.joined = false;
+    }
+  }
+
+  // neu-meet patch: Meet refuses the account every time and lets a guest in. Driven through joinMeeting, knocks and all.
+  console.log('\n=== neu-meet: a refused account knocks as a guest ===');
+  {
+    const REFUSED = googleJoinRefusedIndicators[0];
+    const IN_CALL = 'button[aria-label*="Share screen"]';
+    // `refuses(knock, signedIn)`: what Meet does with each visit; otherwise it shows a guest lobby that lets the bot in
+    const meet = (refuses: (knock: number, signedIn: boolean) => boolean) => {
+      const visible: string[] = [];
+      const page = mockPage(visible);
+      const knocks: boolean[] = [];
+      page.goto = async () => {
+        const signedIn = page.cookiesCleared === 0;
+        knocks.push(signedIn);
+        visible.splice(0, visible.length, ...(refuses(knocks.length, signedIn) ? [REFUSED]
+          : [...(signedIn ? [] : [googleNameInputSelectors[0]]), googleJoinButtonSelectors[1], IN_CALL]));
+      };
+      const locator = page.locator;
+      page.locator = (sel: string) => ({ count: async () => 0, first: () => ({ ...locator(sel).first(), getAttribute: async () => null }) });
+      page.knocks = knocks;
+      return page;
+    };
+    const run = async (page: any, authenticated = true) => {
+      guestFallback.joined = false;
+      meetingReached.yes = false;
+      const got = await joinMeeting(page, { meetingUrl: 'https://meet.google.com/abc-defg-hij', botName: 'Vexa Bot', authenticated,
+        uiInteractionMode: 'synthetic', waitingRoomTimeoutMs: 60_000 }).catch((e) => e);
+      return { got, knocks: page.knocks.map((s: boolean) => (s ? 'account' : 'guest')).join(), guest: guestFallback.joined, reached: meetingReached.yes };
+    };
+    let r = await run(meet((_, signedIn) => signedIn));
+    check('the account always refused → in as a guest on knock 3', r.got.admitted === true && r.knocks === 'account,account,guest', JSON.stringify(r));
+    check('…on record, so the session is not saved back', r.guest === true && r.reached === true);
+    r = await run(meet((knock) => knock === 1));
+    check('the account refused once → in as itself on knock 2', r.got.admitted === true && r.knocks === 'account,account' && !r.guest, JSON.stringify(r));
+    r = await run(meet(() => true));
+    check('everyone refused → two knocks each, then the refusal', r.got instanceof GoogleJoinRefusedError
+      && r.knocks === 'account,account,guest,guest' && !r.reached, `${r.got} ${r.knocks}`);
+    const guest = meet(() => true);
+    r = await run(guest, false);
+    check('a guest bot refused → three knocks, as before', r.got instanceof GoogleJoinRefusedError && guest.knocks.length === 3 && !r.guest, `${r.got}`);
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
